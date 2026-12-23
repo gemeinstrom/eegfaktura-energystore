@@ -66,7 +66,7 @@ func (rde *RawDataEngine) HandleStart(ctx *EngineContext) error {
 			}
 			qfn, ok := Functions[strings.ToUpper(fn)]
 			if !ok {
-				return errors.New(fmt.Sprintf("Unknown function found %s", fn))
+				return fmt.Errorf("Unknown function found %s", fn)
 			}
 			rde.function, err = qfn(strings.Split(pa, ","), rde.cps)
 			if err != nil {
@@ -86,6 +86,9 @@ func (rde *RawDataEngine) HandleEnd(ctx *EngineContext) error {
 	return rde.function.HandleFinish(ctx)
 }
 
+// QueryIntraDayReport, QueryLoadCurveReport and QueryCombinedReports run a dashboard report over the rows.
+// Production goes through calculation.dashboardReport (day sums or rows); these stay as the rows-path
+// reference for the tests (calculation/daysum_dashboard_ops_test.go, scenario/s07_s12_test.go).
 func QueryIntraDayReport(tenant, ecid string, start, end time.Time) ([]interface{}, error) {
 	c, _ := NewIntraDayFunction()
 	e := &Engine{c}
@@ -98,9 +101,15 @@ func QueryIntraDayReport(tenant, ecid string, start, end time.Time) ([]interface
 	return (c.(EnergyReportConsumer)).GetResult(), nil
 }
 
-func QueryLoadCurveReport(tenant, ecid string, start, end time.Time) ([]interface{}, error) {
+// NewPeriodLoadCurve is the load curve of start..end; the length of the period sets its segments.
+func NewPeriodLoadCurve(start, end time.Time) EnergyConsumer {
 	tsFn, initFn, nameFn := determineTimeShiftFunction(start, end)
 	c, _ := NewLoadCurveFunction(tsFn, nameFn, initFn)
+	return c
+}
+
+func QueryLoadCurveReport(tenant, ecid string, start, end time.Time) ([]interface{}, error) {
+	c := NewPeriodLoadCurve(start, end)
 	e := &Engine{c}
 
 	sm := time.Now()
@@ -199,7 +208,7 @@ func determineTimeShiftFunction(start, end time.Time) (AddCacheTimeFunc, InitCac
 func parseFunction(f []string) (fn string, pa string, err error) {
 
 	if len(f) > 1 {
-		err = errors.New(fmt.Sprintf("Unknown function declared %+v", f))
+		err = fmt.Errorf("Unknown function declared %+v", f)
 		return
 	}
 	m := re.FindStringSubmatch(f[0])

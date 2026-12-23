@@ -76,7 +76,7 @@ func memberRouter(t *testing.T, url string) http.Handler {
 func groupToken(groups ...string) string {
 	return "Bearer " + fakeoidc.Token(map[string]any{
 		"tenant": []string{tenant}, "access_groups": groups, "sub": "member-1",
-		"email": "member@example.org", "realm_access": map[string]any{"roles": []string{}},
+		"email": "member@example.org", "email_verified": true, "realm_access": map[string]any{"roles": []string{}},
 	})
 }
 
@@ -94,7 +94,8 @@ func perMeter(cp string) map[string][2]string {
 	return map[string][2]string{
 		"report": {v2 + "/report", `{"reportInterval":{"year":2026,"segment":6,"type":"YM"},"participants":[{"participantId":"P1","meters":[{"meterId":"` +
 			cp + `","meterDir":"CONSUMPTION","from":` + fmt.Sprint(start) + `,"until":` + fmt.Sprint(end) + `}]}]}`},
-		"raw": {v2 + "/raw", fmt.Sprintf(`{"meters":["%s"],"start":%d,"end":%d}`, cp, start, end)},
+		"raw":   {v2 + "/raw", fmt.Sprintf(`{"meters":["%s"],"start":%d,"end":%d}`, cp, start, end)},
+		"daily": {v2 + "/daily", dailyBody(cp)},
 		"billing-check": {v2 + "/billing-check", fmt.Sprintf(`{"start":%d,"end":%d,"cps":[{"meteringPoint":"%s","direction":"CONSUMPTION","activeSince":%d,"inactiveSince":%d}]}`,
 			start, end, cp, start, end)},
 		"excel report": {"/eeg/" + ecId + "/excel/report/download", fmt.Sprintf(`{"start":%d,"end":%d,"communityId":"%s","cps":[{"meteringPoint":"%s","direction":"CONSUMPTION","activeSince":%d,"inactiveSince":%d}]}`,
@@ -189,7 +190,10 @@ func TestTokenWithoutGroupIsRestricted(t *testing.T) {
 	for name, rt := range perMeter(meter) {
 		assert.Equal(t, 200, send(h, noGroup, "POST", rt[0], rt[1]).Code, name)
 	}
-	assert.Equal(t, 403, send(h, noGroup, "POST", "/eeg/"+ecId+"/excel/export/2026/6", "").Code)
+	// a token without a group is restricted like a member on an admin-only route
+	start, end := ms(day), ms(day.Add(23*time.Hour+45*time.Minute))
+	assert.Equal(t, 403, send(h, noGroup, "POST", "/eeg/v2/"+ecId+"/rawdata/delete",
+		fmt.Sprintf(`{"meteringPoint":"%s","start":%d,"end":%d,"dryRun":true}`, meter, start, end)).Code)
 }
 
 func TestMemberBackendDownIs503(t *testing.T) {
@@ -219,15 +223,12 @@ func TestMemberWithoutBackendConfigIs503(t *testing.T) {
 	}
 }
 
-func TestMemberWritesAndCommunityExportsAre403(t *testing.T) {
+func TestMemberWritesAre403(t *testing.T) {
 	b := startBackend(t)
 	h := memberRouter(t, b.URL)
 
-	rec := send(h, memberAuth, "POST", "/eeg/"+ecId+"/excel/export/2026/6", "")
-	assert.Equal(t, 403, rec.Code, "export of every metering point by mail")
-
 	start, end := ms(day), ms(day.Add(23*time.Hour+45*time.Minute))
-	rec = send(h, memberAuth, "POST", "/eeg/v2/"+ecId+"/rawdata/delete",
+	rec := send(h, memberAuth, "POST", "/eeg/v2/"+ecId+"/rawdata/delete",
 		fmt.Sprintf(`{"meteringPoint":"%s","start":%d,"end":%d,"dryRun":true}`, meter, start, end))
 	assert.Equal(t, 403, rec.Code, "raw data delete")
 
@@ -241,23 +242,33 @@ func TestMemberWritesAndCommunityExportsAre403(t *testing.T) {
 	assert.Equal(t, int32(0), b.calls.Load())
 }
 
-// The Basic-auth /query API keeps its behaviour for users without a group or with /EEG_USER: it is not
-// restricted and does not ask the backend.
-func TestBasicApiUnrestricted(t *testing.T) {
+// The Basic-auth /query API is admin-only: members and users without a group get 403, without a backend
+// call (there is no bearer token to look up their meters with).
+func TestBasicApiAdminOnly(t *testing.T) {
 	b := startBackend(t)
 	h := memberRouter(t, b.URL)
 	start, end := ms(day), ms(day.Add(23*time.Hour+45*time.Minute))
-	for user, claims := range map[string]map[string]any{
-		"api-nogroup": {"tenant": []string{tenant}},
-		"api-member":  {"tenant": []string{tenant}, "access_groups": []string{"/EEG_USER"}},
+	for user, c := range map[string]struct {
+		claims map[string]any
+		want   int
+	}{
+		"api-nogroup": {map[string]any{"tenant": []string{tenant}}, 403},
+		"api-member":  {map[string]any{"tenant": []string{tenant}, "access_groups": []string{"/EEG_USER"}}, 403},
+		"api-admin":   {map[string]any{"tenant": []string{tenant}, "access_groups": []string{"/EEG_ADMIN"}}, 200},
+		"api-owner":   {map[string]any{"tenant": []string{tenant}, "access_groups": []string{"/EEG_OWNER"}}, 200},
+		// a superuser without a group: the password grant's ID token carries no realm_access (the realm
+		// roles mapper has no id.token.claim), so the role is invisible here and the account is refused
+		"api-super": {map[string]any{"tenant": []string{tenant}}, 403},
 	} {
-		fakeoidc.SetUser(user, apiPass, claims)
+		fakeoidc.SetUser(user, apiPass, c.claims)
 		for _, path := range []string{"/query/rawdata", "/query/" + ecId + "/metadata"} {
 			rec := apitest.Do(h, apitest.Request{Method: "POST", Path: path,
 				Body:   fmt.Sprintf(`{"cps":[{"meteringPoint":"%s"}],"ecId":"%s","start":%d,"end":%d}`, otherMeter, ecId, start, end),
 				Header: map[string]string{"Authorization": apitest.Basic(user, apiPass), "X-Tenant": tenant}})
-			assert.Equal(t, 200, rec.Code, "%s %s", user, path)
-			assert.Contains(t, rec.Body.String(), otherMeter, "%s %s", user, path)
+			assert.Equal(t, c.want, rec.Code, "%s %s", user, path)
+			if c.want == 200 { // admins see the community's data, also another member's meter
+				assert.Contains(t, rec.Body.String(), otherMeter, "%s %s", user, path)
+			}
 		}
 	}
 	assert.Equal(t, int32(0), b.calls.Load())

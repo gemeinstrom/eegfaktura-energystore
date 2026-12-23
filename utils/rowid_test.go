@@ -102,6 +102,28 @@ func TestIsLineDateOutOfRange(t *testing.T) {
 	assert.True(t, IsLineDateOutOfRange(until.Add(24*time.Hour), r))
 }
 
+// The until day ends at local midnight, whatever its length: 25 h on 2026-10-25, 23 h on 2026-03-29.
+func TestIsLineDateOutOfRangeClockChangeDays(t *testing.T) {
+	v := tz.Vienna
+	from := time.Date(2026, 1, 1, 0, 0, 0, 0, v)
+	until := func(y int, m time.Month, d int) [2]int64 {
+		return [2]int64{from.UnixMilli(), time.Date(y, m, d, 0, 0, 0, 0, v).UnixMilli()}
+	}
+
+	autumn := until(2026, 10, 25)
+	last := time.Date(2026, 10, 25, 23, 45, 0, 0, v)
+	assert.False(t, IsLineDateOutOfRange(last, autumn), "25 h day: 23:45 local is still the until day")
+	assert.True(t, IsLineDateOutOfRange(time.Date(2026, 10, 26, 0, 0, 0, 0, v), autumn))
+
+	spring := until(2026, 3, 29)
+	assert.False(t, IsLineDateOutOfRange(time.Date(2026, 3, 29, 23, 45, 0, 0, v), spring))
+	assert.True(t, IsLineDateOutOfRange(time.Date(2026, 3, 30, 0, 0, 0, 0, v), spring), "23 h day: 00:00 of the next day is out")
+
+	// the day before the 25 h day ends at its own midnight
+	assert.False(t, IsLineDateOutOfRange(time.Date(2026, 10, 24, 23, 45, 0, 0, v), until(2026, 10, 24)))
+	assert.True(t, IsLineDateOutOfRange(time.Date(2026, 10, 25, 0, 0, 0, 0, v), until(2026, 10, 24)))
+}
+
 func TestExamineDirection(t *testing.T) {
 	assert.Equal(t, model.PRODUCER_DIRECTION, ExamineDirection([]model.MqttEnergyData{{MeterCode: model.CODE_CON}, {MeterCode: model.CODE_PLUS}}))
 	assert.Equal(t, model.PRODUCER_DIRECTION, ExamineDirection([]model.MqttEnergyData{{MeterCode: model.CODE_GEN_TF}}))
@@ -117,7 +139,6 @@ func TestSliceHelpers(t *testing.T) {
 	assert.Equal(t, 0, GetInt([]int{1}, -1))
 	assert.Equal(t, 1, GetInt([]int{1}, 0))
 	assert.Equal(t, 1.235, RoundToFixed(1.23456, 3))
-	assert.Equal(t, []int{4, 4}, InitSlice(4, make([]int, 2)))
 
 	c, p := CountConsumerProducer([]*model.CounterPointMeta{{Dir: model.CONSUMER_DIRECTION}, {Dir: model.PRODUCER_DIRECTION}, {Dir: model.CONSUMER_DIRECTION}})
 	assert.Equal(t, 2, c)
@@ -162,4 +183,27 @@ func TestStringSliceHelpers(t *testing.T) {
 	assert.Equal(t, 6.5, Sum([]float64{1, 2.5, 3}))
 	assert.True(t, GetBool([]bool{true}, 0))
 	assert.False(t, GetBool([]bool{true}, 1))
+}
+
+// DayKey and the meta record key are part of the stored data (range bounds of the row scans, the meta record key):
+// they are pinned byte by byte.
+func TestDayKeyAndMetaRecordId(t *testing.T) {
+	assert.Equal(t, "2026/03/05/", DayKey(time.Date(2026, 3, 5, 23, 59, 59, 0, time.Local)))
+	assert.Equal(t, "2028/12/31/", DayKey(time.Date(2028, 12, 31, 0, 0, 0, 0, time.Local)))
+	assert.Equal(t, "0999/01/09/", DayKey(time.Date(999, 1, 9, 0, 0, 0, 0, time.Local)))
+	assert.Equal(t, "cpmeta/0", model.MetaRecordId)
+}
+
+func TestGapDaysContains(t *testing.T) {
+	d := func(day int) time.Time { return time.Date(2026, 6, day, 0, 0, 0, 0, tz.Vienna) }
+	gaps := NewGapDays([]model.DateGap{{From: d(10).UnixMilli(), To: d(12).UnixMilli()}})
+	assert.False(t, gaps.Contains(d(10).Add(-15*time.Minute)))
+	assert.True(t, gaps.Contains(d(10)), "first gap day")
+	assert.True(t, gaps.Contains(d(12).Add(23*time.Hour+45*time.Minute)), "last gap day up to 23:59")
+	assert.False(t, gaps.Contains(d(13)))
+	assert.False(t, NewGapDays(nil).Contains(d(11)))
+	several := NewGapDays([]model.DateGap{{From: d(20).UnixMilli(), To: d(22).UnixMilli()}, {From: d(10).UnixMilli(), To: d(12).UnixMilli()}, {From: d(11).UnixMilli(), To: d(14).UnixMilli()}})
+	assert.True(t, several.Contains(d(13)), "second of two overlapping gaps")
+	assert.True(t, several.Contains(d(21)), "gap listed first")
+	assert.False(t, several.Contains(d(15)), "between the gaps")
 }

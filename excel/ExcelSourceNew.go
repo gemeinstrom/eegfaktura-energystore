@@ -23,6 +23,15 @@ func normalizeHeader(header string) string {
 	}, header)
 }
 
+// headerColumns maps the value columns of a header row (all but the first) to their index, converted by conv.
+func headerColumns[T any](cols []string, conv func(string) T) map[int]T {
+	m := make(map[int]T, len(cols)-1)
+	for i, c := range cols[1:] {
+		m[i] = conv(c)
+	}
+	return m
+}
+
 func calcRawDataMatrixLen(a []float64, step int) int {
 	l := len(a) - 1
 	if l < 1 {
@@ -33,10 +42,8 @@ func calcRawDataMatrixLen(a []float64, step int) int {
 
 func ImportExcelEnergyFileNew(ctx context.Context, f *excelize.File, sheet string, db ebow.IBowStorage) error {
 
-	exp := "DD.MM.YYYY HH:MM:SS"
-	style, err := f.NewStyle(&excelize.Style{CustomNumFmt: &exp})
-	err = f.SetCellStyle(sheet, "A12", "A15", style)
-
+	// Stream the sheet. Nothing may touch the worksheet before (no SetCellStyle or the like): excelize would load
+	// the whole sheet into memory and Rows would marshal it back first (the year file: 153 MB of XML).
 	rows, err := f.Rows(sheet)
 	if err != nil {
 		glog.ErrorContext(ctx, err)
@@ -57,16 +64,13 @@ func ImportExcelEnergyFileNew(ctx context.Context, f *excelize.File, sheet strin
 
 	t := time.Now()
 	totalRowCols := 0
-	skippedRows, firstSkippedRow, firstSkippedStyle := 0, 0, 0
+	skippedRows, firstSkippedRow := 0, 0
 	for rows.Next() {
 		totalRowCols = totalRowCols + 1
 		if cols, err := rows.Columns(excelize.Options{RawCellValue: true}); err == nil && len(cols) > 0 {
 			switch normalizeHeader(cols[0]) {
 			case "meteringpointid":
-				excelHeader.meteringPointId = make(map[int]string, len(cols)-1)
-				for i, c := range cols[1:] {
-					excelHeader.meteringPointId[i] = c
-				}
+				excelHeader.meteringPointId = headerColumns(cols, func(c string) string { return c })
 			case "spaltensumme", "meteringinterval",
 				"name", "meteringreason", "numberofmeteringintervals",
 				"spaltensummeminimalequalität", "datacompleteness",
@@ -74,25 +78,13 @@ func ImportExcelEnergyFileNew(ctx context.Context, f *excelize.File, sheet strin
 				"dataperiodend", "dataperiodstart":
 				continue
 			case "energydirection":
-				excelHeader.energyDirection = make(map[int]model.MeterDirection, len(cols)-1)
-				for i, c := range cols[1:] {
-					excelHeader.energyDirection[i] = model.MeterDirection(c)
-				}
+				excelHeader.energyDirection = headerColumns(cols, func(c string) model.MeterDirection { return model.MeterDirection(c) })
 			case "periodend", "reportfilterend":
-				excelHeader.periodEnd = make(map[int]string, len(cols)-1)
-				for i, c := range cols[1:] {
-					excelHeader.periodEnd[i] = excelDateToString(c)
-				}
+				excelHeader.periodEnd = headerColumns(cols, excelDateToString)
 			case "periodstart", "reportfilterstart":
-				excelHeader.periodStart = make(map[int]string, len(cols)-1)
-				for i, c := range cols[1:] {
-					excelHeader.periodStart[i] = excelDateToString(c)
-				}
+				excelHeader.periodStart = headerColumns(cols, excelDateToString)
 			case "metercode":
-				excelHeader.meterCode = make(map[int]MeterCodeType, len(cols)-1)
-				for i, c := range cols[1:] {
-					excelHeader.meterCode[i] = returnMeterCode(strings.ToUpper(c))
-				}
+				excelHeader.meterCode = headerColumns(cols, func(c string) MeterCodeType { return returnMeterCode(strings.ToUpper(c)) })
 			default:
 				if isDate(cols[0]) {
 					d, m, y, hh, mm, ss := getExcelDate(cols[0])
@@ -118,7 +110,6 @@ func ImportExcelEnergyFileNew(ctx context.Context, f *excelize.File, sheet strin
 					rawData, visited := rowIdVisited[rawDataId]
 					if !visited {
 						rawData = &model.RawSourceLine{Consumers: []float64{}, Producers: []float64{}, QoVConsumers: []int{}, QoVProducers: []int{}}
-						//rawData.Id = fmt.Sprintf("CP/%d/%.2d/%.2d/%.2d/%.2d/%.2d", y, m, d, hh, mm, ss)
 						rawData.Id = rawDataId
 						_ = db.GetLine(rawData)
 					}
@@ -170,9 +161,6 @@ func ImportExcelEnergyFileNew(ctx context.Context, f *excelize.File, sheet strin
 							v.Count += 1
 						}
 					}
-					//rawDatas = append(rawDatas,
-					//	&model.RawSourceLine{Id: rawData.Id, Consumers: consumerMatrix.Elements, Producers: producerMatrix.Elements,
-					//		QoVConsumers: rawData.QoVConsumers, QoVProducers: rawData.QoVProducers})
 					rIdx += 1
 					rowIdVisited[rawDataId] = &model.RawSourceLine{Id: rawData.Id, Consumers: consumerMatrix.Elements, Producers: producerMatrix.Elements,
 						QoVConsumers: rawData.QoVConsumers, QoVProducers: rawData.QoVProducers}
@@ -180,21 +168,16 @@ func ImportExcelEnergyFileNew(ctx context.Context, f *excelize.File, sheet strin
 					skippedRows++
 					if skippedRows == 1 {
 						firstSkippedRow = totalRowCols
-						cell, _ := excelize.CoordinatesToCellName(1, totalRowCols)
-						s, e := f.GetCellStyle(sheet, cell)
-						if e != nil {
-							glog.ErrorContextf(ctx, "Error get cell format %v", e)
-						}
-						firstSkippedStyle = s
 					}
 				}
 			}
 		}
 	}
 
-	if skippedRows > 0 { // one line per sheet, no cell content
-		glog.WarningContextf(ctx, "Could not handle row format, %d rows skipped; first skipped row %d (cell style %d)",
-			skippedRows, firstSkippedRow, firstSkippedStyle)
+	// one line per sheet, no cell content; no cell style either: reading it loads the whole sheet (see Rows above)
+	if skippedRows > 0 {
+		glog.WarningContextf(ctx, "Could not handle row format, %d rows skipped; first skipped row %d",
+			skippedRows, firstSkippedRow)
 	}
 	if !excelHeaderInitialized {
 		return fmt.Errorf("no energy data found in sheet %s", sheet)
@@ -208,7 +191,7 @@ func ImportExcelEnergyFileNew(ctx context.Context, f *excelize.File, sheet strin
 		return err
 	}
 
-	rawMeta := &model.RawSourceMeta{Id: fmt.Sprintf("cpmeta/%d", 0), CounterPoints: updatedCpMeta, NumberOfMetering: rIdx}
+	rawMeta := &model.RawSourceMeta{Id: model.MetaRecordId, CounterPoints: updatedCpMeta, NumberOfMetering: rIdx}
 	err = db.SetMeta(rawMeta)
 	if err != nil {
 		glog.ErrorContext(ctx, err.Error())

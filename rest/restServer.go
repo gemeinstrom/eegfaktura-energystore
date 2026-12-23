@@ -26,18 +26,17 @@ func NewRestServer() *mux.Router {
 	r := mux.NewRouter()
 	r.Use(logging.MuxRoute) // route template for the access line (logging.AccessLog, server.go)
 	r.HandleFunc("/eeg/v2/{ecid}/report", middleware.ProtectApp(fetchEnergyReportV2())).Methods("POST")
+	r.HandleFunc("/eeg/v2/{ecid}/daily", middleware.ProtectApp(fetchDailyValues())).Methods("POST")
 	r.HandleFunc("/eeg/v2/{ecid}/meta", middleware.ProtectApp(queryMetaData(true))).Methods("GET")
 	r.HandleFunc("/eeg/v2/{ecid}/raw", middleware.ProtectApp(fetchRawEnergyV2())).Methods("POST")
 	r.HandleFunc("/eeg/v2/{ecid}/rawdata/delete", middleware.ProtectApp(deleteRawData())).Methods("POST")
 	r.HandleFunc("/eeg/v2/{ecid}/intra-day-report", middleware.ProtectApp(fetchIntraDayReportV2())).Methods("POST")
-	r.HandleFunc("/eeg/v2/{ecid}/load-curve-report", middleware.ProtectApp(fetchLoadCurveReportV2())).Methods("POST")
-	r.HandleFunc("/eeg/v2/{ecid}/load-curve-report", middleware.ProtectApp(getLoadCurveReportV2())).Methods("GET")
-	r.HandleFunc("/eeg/v2/{ecid}/combined-report", middleware.ProtectApp(fetchCombinedReportV2())).Methods("POST")
-	r.HandleFunc("/eeg/v2/{ecid}/combined-report", middleware.ProtectApp(getCombinedReportV2())).Methods("GET")
+	r.HandleFunc("/eeg/v2/{ecid}/load-curve-report", middleware.ProtectApp(loadCurveReportV2())).Methods("POST", "GET")
+	r.HandleFunc("/eeg/v2/{ecid}/combined-report", middleware.ProtectApp(combinedReportV2())).Methods("POST", "GET")
 	r.HandleFunc("/eeg/v2/{ecid}/summary", middleware.ProtectApp(fetchSummaryReportV2())).Methods("POST")
 	r.HandleFunc("/eeg/v2/{ecid}/billing-check", middleware.ProtectApp(fetchBillingCheck())).Methods("POST")
 	r.HandleFunc("/eeg/{ecid}/lastRecordDate", middleware.ProtectApp(lastRecordDate())).Methods("GET")
-	r.HandleFunc("/eeg/{ecid}/excel/export/{year}/{month}", middleware.ProtectApp(exportMeteringData())).Methods("POST")
+	// a file: not compressed (uncompressed in compress.go)
 	r.HandleFunc("/eeg/{ecid}/excel/report/download", middleware.ProtectApp(exportReport())).Methods("POST")
 	// Kubernetes probes, unauthenticated (rest/health.go)
 	r.HandleFunc("/healthz", healthz).Methods("GET", "HEAD")
@@ -52,8 +51,6 @@ func fetchEnergyReportV2() middleware.JWTHandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request, claims *middleware.PlatformClaims, tenant string) {
 		vars := mux.Vars(r)
 		ecid := vars["ecid"]
-		startMonitor := time.Now()
-		glog.V(4).Infof("Start Time Monitor fetchEnergyReport. %s\n", tenant)
 		energy := &model.ReportResponse{}
 
 		var request model.ReportRequest
@@ -100,7 +97,6 @@ func fetchEnergyReportV2() middleware.JWTHandlerFunc {
 			}
 			energy.Meta = meta
 		}
-		glog.V(4).Infof("Time Monitor fetchEnergyReport. %v\n", time.Now().Sub(startMonitor))
 		respondWithJSON(w, http.StatusOK, &energy)
 	}
 }
@@ -110,8 +106,6 @@ func fetchRawEnergyV2() middleware.JWTHandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request, claims *middleware.PlatformClaims, tenant string) {
 		vars := mux.Vars(r)
 		ecId := vars["ecid"]
-		startMonitor := time.Now()
-		glog.V(4).Infof("Start Time Monitor fetchEnergyReport. %s\n", tenant)
 
 		var request model.RawDataRequest
 		err := json.NewDecoder(r.Body).Decode(&request)
@@ -142,7 +136,6 @@ func fetchRawEnergyV2() middleware.JWTHandlerFunc {
 			return
 		}
 
-		glog.V(4).Infof("Time Monitor fetchRawData. %v\n", time.Now().Sub(startMonitor))
 		respondWithJSON(w, http.StatusOK, &resp)
 	}
 }
@@ -228,39 +221,6 @@ func lastRecordDate() middleware.JWTHandlerFunc {
 	}
 }
 
-func exportMeteringData() middleware.JWTHandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request, claims *middleware.PlatformClaims, tenant string) {
-		// sends the energy of every metering point of the community
-		if denyMember(w, claims) {
-			return
-		}
-		email := claims.Email
-		vars := mux.Vars(r)
-		var year, month int
-		var err error
-		year, err = strconv.Atoi(vars["year"])
-		ecid := vars["ecid"]
-		if err != nil {
-			respondWithError(w, http.StatusBadRequest, "Year not defined")
-			return
-		}
-		month, err = strconv.Atoi(vars["month"])
-		if err != nil {
-			respondWithError(w, http.StatusBadRequest, "Month not defined")
-			return
-		}
-
-		glog.V(3).Infof("Send energy export mail tenant=%s", tenant)
-
-		err = excel.ExportEnergyDataToMail(r.Context(), tenant, ecid, email, year, month, nil)
-		if err != nil {
-			respondWithQueryError(r.Context(), w, http.StatusBadRequest, err)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-	}
-}
-
 func exportReport() middleware.JWTHandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request, claims *middleware.PlatformClaims, tenant string) {
 
@@ -276,8 +236,14 @@ func exportReport() middleware.JWTHandlerFunc {
 			return
 		}
 		meters := make([]string, len(cps.Cps))
+		gaps := make([][]model.DateGap, len(cps.Cps))
 		for i, cp := range cps.Cps {
 			meters[i] = cp.MeteringPoint
+			gaps[i] = cp.Gaps
+		}
+		if err := model.ValidateRequestGaps(gaps); err != nil {
+			respondWithError(w, http.StatusBadRequest, err.Error())
+			return
 		}
 		own, ok := allowMeters(w, r, claims, tenant, meters)
 		if !ok {
@@ -319,8 +285,6 @@ func fetchIntraDayReportV2() middleware.JWTHandlerFunc {
 		vars := mux.Vars(r)
 		ecid := vars["ecid"]
 
-		startMonitor := time.Now()
-		glog.V(4).Infof("tenant=%s Start Time Monitor fetchIntraDayReport.", tenant)
 		var request struct {
 			Start int64 `json:"start"`
 			End   int64 `json:"end"`
@@ -332,8 +296,7 @@ func fetchIntraDayReportV2() middleware.JWTHandlerFunc {
 			return
 		}
 
-		resp, err := store.QueryIntraDayReport(tenant, ecid, time.UnixMilli(request.Start), time.UnixMilli(request.End))
-		glog.V(4).Infof("tenant=%s Time Monitor fetchIntraDayReport. %v Sec.", tenant, time.Now().Sub(startMonitor).Seconds())
+		resp, err := calculation.IntraDayReport(tenant, ecid, time.UnixMilli(request.Start), time.UnixMilli(request.End))
 		if err != nil {
 			respondWithQueryError(r.Context(), w, http.StatusBadRequest, err)
 			return
@@ -342,60 +305,29 @@ func fetchIntraDayReportV2() middleware.JWTHandlerFunc {
 	}
 }
 
-func fetchLoadCurveReportV2() middleware.JWTHandlerFunc {
+// loadCurveReportV2 serves the load curve report: the range in the body (POST) or in the query (GET).
+func loadCurveReportV2() middleware.JWTHandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request, claims *middleware.PlatformClaims, tenant string) {
-		vars := mux.Vars(r)
-		ecid := vars["ecid"]
+		ecid := mux.Vars(r)["ecid"]
 
-		startMonitor := time.Now()
-		glog.V(4).Infof("Start Time Monitor fetchLoadCurveReport. %s\n", tenant)
-		var request struct {
-			Start int64 `json:"start"`
-			End   int64 `json:"end"`
-		}
-
-		err := json.NewDecoder(r.Body).Decode(&request)
-		if err != nil {
-			respondWithError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-
-		resp, err := store.QueryLoadCurveReport(tenant, ecid, time.UnixMilli(request.Start), time.UnixMilli(request.End))
-		glog.V(4).Infof("Time Monitor fetchLoadCurveReport. %v\n", time.Now().Sub(startMonitor))
-		if err != nil {
-			respondWithQueryError(r.Context(), w, http.StatusBadRequest, err)
-			return
-		}
-		respondWithJSON(w, http.StatusOK, &resp)
-	}
-}
-
-func getLoadCurveReportV2() middleware.JWTHandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request, claims *middleware.PlatformClaims, tenant string) {
-		vars := mux.Vars(r)
-		ecid := vars["ecid"]
-
-		startMonitor := time.Now()
-		glog.V(4).Infof("Start Time Monitor fetchLoadCurveReport. %s\n", tenant)
 		var start, end int64
-		startQuery := r.URL.Query().Get("start")
-		endQuery := r.URL.Query().Get("end")
-
 		var err error
-		if len(startQuery) > 0 {
-			start, err = strconv.ParseInt(startQuery, 10, 64)
+		if r.Method == http.MethodGet {
+			start, end, err = queryRange(r)
+		} else {
+			var request struct {
+				Start int64 `json:"start"`
+				End   int64 `json:"end"`
+			}
+			err = json.NewDecoder(r.Body).Decode(&request)
+			start, end = request.Start, request.End
 		}
-		if len(endQuery) > 0 {
-			end, err = strconv.ParseInt(endQuery, 10, 64)
-		}
-
 		if err != nil {
 			respondWithError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 
-		resp, err := store.QueryLoadCurveReport(tenant, ecid, time.UnixMilli(start), time.UnixMilli(end))
-		glog.V(4).Infof("Time Monitor fetchLoadCurveReport. %v\n", time.Now().Sub(startMonitor))
+		resp, err := calculation.LoadCurveReport(tenant, ecid, time.UnixMilli(start), time.UnixMilli(end))
 		if err != nil {
 			respondWithQueryError(r.Context(), w, http.StatusBadRequest, err)
 			return
@@ -404,27 +336,31 @@ func getLoadCurveReportV2() middleware.JWTHandlerFunc {
 	}
 }
 
-func fetchCombinedReportV2() middleware.JWTHandlerFunc {
+// combinedReportV2 serves the combined report: reports and range in the body (POST) or in the query (GET).
+func combinedReportV2() middleware.JWTHandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request, claims *middleware.PlatformClaims, tenant string) {
-		vars := mux.Vars(r)
-		ecid := vars["ecid"]
+		ecid := mux.Vars(r)["ecid"]
 
-		startMonitor := time.Now()
-		glog.V(4).Infof("Start Time Monitor fetchCombinedReport. %s\n", tenant)
 		var request struct {
 			Reports []string `json:"reports"`
 			Start   int64    `json:"start"`
 			End     int64    `json:"end"`
 		}
-
-		err := json.NewDecoder(r.Body).Decode(&request)
+		var err error
+		if r.Method == http.MethodGet {
+			request.Start, request.End, err = queryRange(r)
+			if reportsQuery := r.URL.Query().Get("reports"); len(reportsQuery) > 0 {
+				request.Reports = strings.Split(reportsQuery, ",")
+			}
+		} else {
+			err = json.NewDecoder(r.Body).Decode(&request)
+		}
 		if err != nil {
 			respondWithError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 
-		resp, err := store.QueryCombinedReports(tenant, ecid, request.Reports, time.UnixMilli(request.Start), time.UnixMilli(request.End))
-		glog.V(4).Infof("Time Monitor fetchCombinedReport. %v\n", time.Now().Sub(startMonitor))
+		resp, err := calculation.CombinedReports(tenant, ecid, request.Reports, time.UnixMilli(request.Start), time.UnixMilli(request.End))
 		if err != nil {
 			respondWithQueryError(r.Context(), w, http.StatusBadRequest, err)
 			return
@@ -433,57 +369,22 @@ func fetchCombinedReportV2() middleware.JWTHandlerFunc {
 	}
 }
 
-func getCombinedReportV2() middleware.JWTHandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request, claims *middleware.PlatformClaims, tenant string) {
-		vars := mux.Vars(r)
-		ecid := vars["ecid"]
-
-		startMonitor := time.Now()
-		glog.V(4).Infof("Start Time Monitor fetchCombinedReport. %s\n", tenant)
-		var request struct {
-			Reports []string `json:"reports"`
-			Start   int64    `json:"start"`
-			End     int64    `json:"end"`
-		}
-
-		startQuery := r.URL.Query().Get("start")
-		endQuery := r.URL.Query().Get("end")
-		reportsQuery := r.URL.Query().Get("reports")
-
-		var err error
-		if len(startQuery) > 0 {
-			request.Start, err = strconv.ParseInt(startQuery, 10, 64)
-		}
-		if len(endQuery) > 0 {
-			request.End, err = strconv.ParseInt(endQuery, 10, 64)
-		}
-
-		if len(reportsQuery) > 0 {
-			request.Reports = strings.Split(reportsQuery, ",")
-		}
-
-		if err != nil {
-			respondWithError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-
-		resp, err := store.QueryCombinedReports(tenant, ecid, request.Reports, time.UnixMilli(request.Start), time.UnixMilli(request.End))
-		glog.V(4).Infof("Time Monitor fetchCombinedReport. %v\n", time.Now().Sub(startMonitor))
-		if err != nil {
-			respondWithQueryError(r.Context(), w, http.StatusBadRequest, err)
-			return
-		}
-		respondWithJSON(w, http.StatusOK, &resp)
+// queryRange reads the optional query parameters start and end (milliseconds). An unparsable start is not
+// reported when end is given and parsable (the later parse overwrites the error), as before.
+func queryRange(r *http.Request) (start, end int64, err error) {
+	if q := r.URL.Query().Get("start"); len(q) > 0 {
+		start, err = strconv.ParseInt(q, 10, 64)
 	}
+	if q := r.URL.Query().Get("end"); len(q) > 0 {
+		end, err = strconv.ParseInt(q, 10, 64)
+	}
+	return
 }
 
 func fetchSummaryReportV2() middleware.JWTHandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request, claims *middleware.PlatformClaims, tenant string) {
 		vars := mux.Vars(r)
 		ecid := vars["ecid"]
-
-		startMonitor := time.Now()
-		glog.V(4).Infof("Start Time Monitor fetchSummaryReport. %s\n", tenant)
 
 		var request model.EnergyReportRequest
 
@@ -494,7 +395,6 @@ func fetchSummaryReportV2() middleware.JWTHandlerFunc {
 		}
 
 		resp, err := calculation.EnergySummary(tenant, ecid, request.Year, request.Segment, request.Period)
-		glog.V(4).Infof("Time Monitor fetchSummaryReport. %v\n", time.Now().Sub(startMonitor))
 		if err != nil {
 			respondWithQueryError(r.Context(), w, http.StatusBadRequest, err)
 			return

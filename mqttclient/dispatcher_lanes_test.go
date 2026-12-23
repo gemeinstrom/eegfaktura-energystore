@@ -18,6 +18,7 @@ import (
 type laneRecorder struct {
 	sleep      time.Duration // per batch
 	panicEvery int           // every n-th batch of an executor panics (0: never)
+	closeGate  chan struct{} // if set, Close of an executor waits until it is closed
 
 	mu        sync.Mutex
 	starts    []string            // tenant per batch start, in order
@@ -88,6 +89,9 @@ func allTrue(n int) []bool {
 }
 
 func (f *fakeExecutor) Close() {
+	if gate := f.rec.closeGate; gate != nil {
+		<-gate
+	}
 	f.rec.mu.Lock()
 	defer f.rec.mu.Unlock()
 	if f.running.Load() > 0 {
@@ -124,6 +128,23 @@ func awaitAcks(t *testing.T, msgs []*testsupport.Message) {
 		}
 		return true
 	}, 30*time.Second, 5*time.Millisecond)
+}
+
+// closeIdleAfterLanes runs closeIdle as if every executor were idle for 2 hours, once the lanes are done with
+// the tenants: a message is acked before its lane resets busy, and closeIdle skips a busy tenant.
+func closeIdleAfterLanes(t *testing.T, d *TopicDispatcher, tenants ...string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		for _, tenant := range tenants {
+			if tq := d.tenants[tenant]; tq == nil || tq.executor == nil || tq.busy {
+				return false
+			}
+		}
+		return true
+	}, 30*time.Second, time.Millisecond)
+	d.closeIdle(time.Now().Add(2 * time.Hour))
 }
 
 // Tenant A has 1,000 queued messages; a message of tenant B waits for at most one batch of A, even with one

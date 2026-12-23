@@ -43,29 +43,15 @@ func (ss *SummarySheet) handleLine(ctx *RunnerContext, line *model.RawSourceLine
 	consumerMatrix, producerMatrix := utils.ConvertLineToMatrix(line)
 
 	for _, p := range ctx.cps {
-		_ = ss.handleParticipantReport(ctx, p, consumerMatrix, producerMatrix, lineDate, line.QoVConsumers, line.QoVProducers)
+		_ = ss.handleParticipantReport(ctx, p, consumerMatrix, producerMatrix, lineDate, line)
 	}
 
-	//for i := 0; i < consumerMatrix.Rows && i < ctx.info.ConsumerCount; i += 1 {
-	//	ss.report.Consumed[i] += consumerMatrix.GetElm(i, 0)
-	//	ss.report.Shared[i] += consumerMatrix.GetElm(i, 1)
-	//	ss.report.Allocated[i] += consumerMatrix.GetElm(i, 2)
-	//	if (i*3)+2 < len(line.QoVConsumers) {
-	//		ss.qovConsumerSlice[i] = ss.qovConsumerSlice[i] && (ctx.checkBegin(lineDate, ctx.periodsConsumer[i].start) || ((line.QoVConsumers[(i*3)] == 1) && (line.QoVConsumers[(i*3)+1] == 1) && (line.QoVConsumers[(i*3)+2] == 1)))
-	//	}
-	//}
-	//for i := 0; i < producerMatrix.Rows && i < ctx.info.ProducerCount; i += 1 {
-	//	ss.report.Produced[i] += producerMatrix.GetElm(i, 0)
-	//	ss.report.Distributed[i] += producerMatrix.GetElm(i, 1)
-	//	if (i*2)+1 < len(line.QoVProducers) {
-	//		ss.qovProducerSlice[i] = ss.qovProducerSlice[i] && (ctx.checkBegin(lineDate, ctx.periodsProducer[i].start) || ((line.QoVProducers[(i*2)] == 1) && (line.QoVProducers[(i*2)+1] == 1)))
-	//	}
-	//}
 	return nil
 }
 
 func (ss *SummarySheet) handleParticipantReport(ctx *RunnerContext, participant *ParticipantCp,
-	consumerMatrix, producerMatrix *model.Matrix, lineDate time.Time, QoVConsumers, QoVProducers []int) error {
+	consumerMatrix, producerMatrix *model.Matrix, lineDate time.Time, line *model.RawSourceLine) error {
+	QoVConsumers, QoVProducers := line.QoVConsumers, line.QoVProducers
 
 	if utils.IsLineDateOutOfRange(lineDate, [2]int64{participant.ActiveSince, participant.InactiveSince}) {
 		return nil
@@ -75,6 +61,25 @@ func (ss *SummarySheet) handleParticipantReport(ctx *RunnerContext, participant 
 	// check metering point in metaMap as well
 	if !ok {
 		return nil
+	}
+
+	// A gap without a value counts like outside the active period; a value in a gap is never hidden: it
+	// counts like any active quarter hour and its day is noted for the metering point cell (platform#310).
+	var hasValue bool
+	if participant.Direction == model.CONSUMER_DIRECTION {
+		hasValue = utils.GapValue(line.Consumers, QoVConsumers, meta.SourceIdx, 3)
+	} else {
+		hasValue = utils.GapValue(line.Producers, QoVProducers, meta.SourceIdx, 2)
+	}
+	inactive, gapValue := utils.GapSlot(lineDate, participant.gapDays, hasValue)
+	if inactive {
+		return nil
+	}
+	if gapValue {
+		day := lineDate.Format("02.01.2006")
+		if n := len(participant.GapValueDays); n == 0 || participant.GapValueDays[n-1] != day {
+			participant.GapValueDays = append(participant.GapValueDays, day)
+		}
 	}
 
 	var qovs []int
@@ -94,6 +99,22 @@ func (ss *SummarySheet) handleParticipantReport(ctx *RunnerContext, participant 
 	}
 	if qovs == nil {
 		return nil
+	}
+	if gapValue {
+		// In a gap a missing value (L0, or a 0 like in utils.GapValue) is no value, even if another value of
+		// the quarter hour is there: it counts neither as L0 nor with its quality; the present values count
+		// as usual (platform#310, finding 9).
+		values, width := line.Producers, 2
+		if participant.Direction == model.CONSUMER_DIRECTION {
+			values, width = line.Consumers, 3
+		}
+		present := make([]int, 0, len(qovs))
+		for k, q := range qovs {
+			if i := meta.SourceIdx*width + k; q != 0 && i < len(values) && values[i] != 0 {
+				present = append(present, q)
+			}
+		}
+		qovs = present
 	}
 
 	allOk := true
@@ -181,6 +202,7 @@ func (ss *SummarySheet) closeSheet(ctx *RunnerContext) error {
 		return id
 	}
 	markL0, markL2, markL3 := markStyle(qovColorL0), markStyle(qovColorL2), markStyle(qovColorL3)
+	markGap := markStyle(gapValueColor)
 
 	sw, err := f.NewStreamWriter(ss.name)
 	if err != nil {
@@ -260,8 +282,7 @@ func (ss *SummarySheet) closeSheet(ctx *RunnerContext) error {
 
 	// Die Tage je Stufe haengen als Kommentar an der Zahl.
 	notes := []excelize.Comment{}
-	addNote := func(row, col int, level string, count int, days []string) {
-		runs := qovDayNote(level, count, days)
+	addRuns := func(row, col int, runs []excelize.RichTextRun) {
 		if runs == nil {
 			return
 		}
@@ -274,11 +295,14 @@ func (ss *SummarySheet) closeSheet(ctx *RunnerContext) error {
 			Cell: axis, Author: "eegfaktura", Width: w, Height: h, Paragraph: runs,
 		})
 	}
+	addNote := func(row, col int, level string, count int, days []string) {
+		addRuns(row, col, qovDayNote(level, count, days))
+	}
 
 	for _, c := range counterpoints.Consumer {
 		line = line + 1
 		err = sw.SetRow(fmt.Sprintf("A%d", line),
-			[]interface{}{excelize.Cell{Value: c.MeteringPoint},
+			[]interface{}{meteringPointCell(c, markGap),
 				excelize.Cell{Value: c.Name},
 				excelize.Cell{Value: c.BeginDate},
 				excelize.Cell{Value: c.EndDate},
@@ -294,6 +318,7 @@ func (ss *SummarySheet) closeSheet(ctx *RunnerContext) error {
 		addNote(line, 7, "L0 (kein Messwert)", c.CountL0, c.Days[0])
 		addNote(line, 8, "L2 (Ersatzwert)", c.CountL2, c.Days[1])
 		addNote(line, 9, "L3 (fehlerhaft)", c.CountL3, c.Days[2])
+		addRuns(line, 1, gapValueNote(c.GapValueDays))
 	}
 
 	line = line + 3
@@ -315,7 +340,7 @@ func (ss *SummarySheet) closeSheet(ctx *RunnerContext) error {
 	for _, c := range counterpoints.Producer {
 		line = line + 1
 		err = sw.SetRow(fmt.Sprintf("A%d", line),
-			[]interface{}{excelize.Cell{Value: c.MeteringPoint},
+			[]interface{}{meteringPointCell(c, markGap),
 				excelize.Cell{Value: c.Name},
 				excelize.Cell{Value: c.BeginDate},
 				excelize.Cell{Value: c.EndDate},
@@ -331,6 +356,7 @@ func (ss *SummarySheet) closeSheet(ctx *RunnerContext) error {
 		addNote(line, 7, "L0 (kein Messwert)", c.CountL0, c.Days[0])
 		addNote(line, 8, "L2 (Ersatzwert)", c.CountL2, c.Days[1])
 		addNote(line, 9, "L3 (fehlerhaft)", c.CountL3, c.Days[2])
+		addRuns(line, 1, gapValueNote(c.GapValueDays))
 	}
 	// Kommentare VOR dem Flush setzen: erst dabei schreibt der StreamWriter das
 	// Blatt endgueltig, samt der Verknuepfung <legacyDrawing> auf die Kommentare.
@@ -416,17 +442,18 @@ func (ss *SummarySheet) summaryMeteringPoints(ctx *RunnerContext) (*SummaryResul
 				ActivePeriod: fmt.Sprintf("%s - %s",
 					time.UnixMilli(cp.ActiveSince).Format("02-01-2006"),
 					time.UnixMilli(cp.InactiveSince).Format("02-01-2006")),
-				DataOk:   cp.QoV, //utils.GetBool(ss.qovConsumerSlice, m.SourceIdx),
-				DataL0:   cp.QoVSum[0],
-				DataL2:   cp.QoVSum[1],
-				DataL3:   cp.QoVSum[2],
-				CountL0:  cp.QoVCount[0],
-				CountL2:  cp.QoVCount[1],
-				CountL3:  cp.QoVCount[2],
-				Days:     cp.QoVDays,
-				Total:    cp.Report.Consumed,  //returnFloatValue(ss.report.Consumed, m.SourceIdx),
-				Coverage: cp.Report.Shared,    //returnFloatValue(ss.report.Shared, m.SourceIdx),
-				Share:    cp.Report.Allocated, //returnFloatValue(ss.report.Allocated, m.SourceIdx),
+				DataOk:       cp.QoV, //utils.GetBool(ss.qovConsumerSlice, m.SourceIdx),
+				DataL0:       cp.QoVSum[0],
+				DataL2:       cp.QoVSum[1],
+				DataL3:       cp.QoVSum[2],
+				CountL0:      cp.QoVCount[0],
+				CountL2:      cp.QoVCount[1],
+				CountL3:      cp.QoVCount[2],
+				Days:         cp.QoVDays,
+				GapValueDays: cp.GapValueDays,
+				Total:        cp.Report.Consumed,  //returnFloatValue(ss.report.Consumed, m.SourceIdx),
+				Coverage:     cp.Report.Shared,    //returnFloatValue(ss.report.Shared, m.SourceIdx),
+				Share:        cp.Report.Allocated, //returnFloatValue(ss.report.Allocated, m.SourceIdx),
 			})
 		} else {
 			summary.Producer = append(summary.Producer, SummaryMeterResult{
@@ -437,17 +464,18 @@ func (ss *SummarySheet) summaryMeteringPoints(ctx *RunnerContext) (*SummaryResul
 				ActivePeriod: fmt.Sprintf("%s - %s",
 					time.UnixMilli(cp.ActiveSince).Format("02-01-2006"),
 					time.UnixMilli(cp.InactiveSince).Format("02-01-2006")),
-				DataOk:   cp.QoV, //utils.GetBool(ss.qovProducerSlice, m.SourceIdx),
-				DataL0:   cp.QoVSum[0],
-				DataL2:   cp.QoVSum[1],
-				DataL3:   cp.QoVSum[2],
-				CountL0:  cp.QoVCount[0],
-				CountL2:  cp.QoVCount[1],
-				CountL3:  cp.QoVCount[2],
-				Days:     cp.QoVDays,
-				Total:    cp.Report.Produced,                         //returnFloatValue(ss.report.Produced, m.SourceIdx),
-				Coverage: cp.Report.Produced - cp.Report.Distributed, //returnFloatValue(ss.report.Produced, m.SourceIdx) - returnFloatValue(ss.report.Distributed, m.SourceIdx),
-				Share:    cp.Report.Distributed,                      //returnFloatValue(ss.report.Distributed, m.SourceIdx),
+				DataOk:       cp.QoV, //utils.GetBool(ss.qovProducerSlice, m.SourceIdx),
+				DataL0:       cp.QoVSum[0],
+				DataL2:       cp.QoVSum[1],
+				DataL3:       cp.QoVSum[2],
+				CountL0:      cp.QoVCount[0],
+				CountL2:      cp.QoVCount[1],
+				CountL3:      cp.QoVCount[2],
+				Days:         cp.QoVDays,
+				GapValueDays: cp.GapValueDays,
+				Total:        cp.Report.Produced,                         //returnFloatValue(ss.report.Produced, m.SourceIdx),
+				Coverage:     cp.Report.Produced - cp.Report.Distributed, //returnFloatValue(ss.report.Produced, m.SourceIdx) - returnFloatValue(ss.report.Distributed, m.SourceIdx),
+				Share:        cp.Report.Distributed,                      //returnFloatValue(ss.report.Distributed, m.SourceIdx),
 			})
 		}
 	}
@@ -460,7 +488,6 @@ func sumMeterResult(s []SummaryMeterResult, elem func(e *SummaryMeterResult) flo
 	for _, e := range s {
 		sum = sum + elem(&e)
 	}
-	//fmt.Printf("Calc: SUM: %v\n", sum)
 	// Rounded like the per-meter cells: excelize writes at most 15 significant digits and cuts off the rest, so
 	// float noise of the sum (21547.977598999998) would otherwise land in the cell as 21547.9775989999.
 	return utils.RoundToFixed(sum, 6)

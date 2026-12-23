@@ -1,7 +1,6 @@
 package store
 
 import (
-	"fmt"
 	"time"
 
 	"at.ourproject/energystore/model"
@@ -162,6 +161,7 @@ func (ca *Cache) CacheLine(ctx *EngineContext, ts time.Time, line *model.RawSour
 	}
 
 	ca.cache = line.DeepCopy(ctx.countCons, ctx.countProd)
+	ca.cache.Id = line.Id // DeepCopy leaves the id out; LoadCurve.HandleEnd needs it to report the last segment
 	// After a gap in the rows the row lies more than one step ahead: the bucket has to be the row's.
 	// A step of 0 from agg(0d) moves nothing, so it ends here too.
 	ca.cacheTime = ca.cacheTime.AddTs(ca.cacheTsFn)
@@ -187,9 +187,6 @@ func (ca *Cache) InitCache(ctx *EngineContext) error {
 		Producers:    make([]float64, ctx.countProd*2),
 		QoVConsumers: make([]int, ctx.countCons*3),
 		QoVProducers: make([]int, ctx.countProd*2)}
-
-	ca.cache.QoVConsumers = utils.InitSlice(1, ca.cache.QoVConsumers)
-	ca.cache.QoVProducers = utils.InitSlice(1, ca.cache.QoVProducers)
 	return nil
 }
 
@@ -197,18 +194,14 @@ func (ca *Cache) addToCache(line *model.RawSourceLine) error {
 	ca.cache.Id = line.Id
 	for i := range line.Consumers {
 		ca.cache.Consumers[i] += line.Consumers[i]
-		if len(line.QoVConsumers) > i {
-			ca.cache.QoVConsumers[i] = calcQoV(ca.cache.QoVConsumers[i], line.QoVConsumers[i])
-		} else {
-			ca.cache.QoVConsumers[i] = calcQoV(ca.cache.QoVConsumers[i], 0)
+		if i < len(line.QoVConsumers) {
+			ca.cache.QoVConsumers[i] = mergeQoV(ca.cache.QoVConsumers[i], line.QoVConsumers[i])
 		}
 	}
 	for i := range line.Producers {
 		ca.cache.Producers[i] += line.Producers[i]
-		if len(line.QoVProducers) > i {
-			ca.cache.QoVProducers[i] = calcQoV(ca.cache.QoVProducers[i], line.QoVProducers[i])
-		} else {
-			ca.cache.QoVProducers[i] = calcQoV(ca.cache.QoVProducers[i], 0)
+		if i < len(line.QoVProducers) {
+			ca.cache.QoVProducers[i] = mergeQoV(ca.cache.QoVProducers[i], line.QoVProducers[i])
 		}
 	}
 	return nil
@@ -226,10 +219,7 @@ func (e *Engine) Query(tenant, ecid string, start, end time.Time) error {
 	}
 	defer db.Close()
 
-	sYear, sMonth, sDay := start.Year(), int(start.Month()), start.Day()
-	eYear, eMonth, eDay := end.Year(), int(end.Month()), end.Day()
-
-	iterCP := db.GetLineRange("CP", fmt.Sprintf("%.4d/%.2d/%.2d/", sYear, sMonth, sDay), fmt.Sprintf("%.4d/%.2d/%.2d/", eYear, eMonth, eDay))
+	iterCP := db.GetLineRange("CP", utils.DayKey(start), utils.DayKey(end))
 	defer iterCP.Close()
 
 	var _lineG1 model.RawSourceLine

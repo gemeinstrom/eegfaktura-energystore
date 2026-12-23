@@ -39,7 +39,7 @@ func seed(t *testing.T) *apitest.Fakes {
 		require.NoError(t, db.SetLine(testsupport.RawLine(testsupport.RowId(ts), []float64{v, v / 2, v / 4}, nil)))
 	}
 	fakeoidc.ResetUsers()
-	fakeoidc.SetUser(apiUser, apiPass, map[string]any{"tenant": []string{tenant}})
+	fakeoidc.SetUser(apiUser, apiPass, map[string]any{"tenant": []string{tenant}, "access_groups": []string{"/EEG_ADMIN"}}) // /query is admin-only
 	return apitest.StartFakes(t)
 }
 
@@ -65,7 +65,8 @@ type route struct {
 func ms(t time.Time) int64 { return t.UnixMilli() }
 
 // routes lists all 18 entry points (14 ProtectApp, 2 ProtectApi, 2 GraphQL fields), counted on
-// 2026-10-02 (m02); billing-check (#73) added 2026-10-21. TestRouteWalkGuard fails when the router has a route this list lacks.
+// 2026-10-02 (m02); billing-check (#73) added 2026-10-21, daily (platform#289) 2026-11-30, mail export removed
+// 2026-12-05 (261205-mm1). TestRouteWalkGuard fails when the router has a route this list lacks.
 func routes() []route {
 	start, end := ms(day), ms(day.Add(23*time.Hour+45*time.Minute))
 	window := fmt.Sprintf(`{"start":%d,"end":%d}`, start, end)
@@ -75,6 +76,7 @@ func routes() []route {
 	v2 := "/eeg/v2/" + ecId
 	return []route{
 		{method: "POST", template: "/eeg/v2/{ecid}/report", path: v2 + "/report", body: report, ok: 200},
+		{method: "POST", template: "/eeg/v2/{ecid}/daily", path: v2 + "/daily", body: dailyBody(meter), ok: 200},
 		{method: "GET", template: "/eeg/v2/{ecid}/meta", path: v2 + "/meta", ok: 200},
 		{method: "POST", template: "/eeg/v2/{ecid}/raw", path: v2 + "/raw", body: fmt.Sprintf(`{"meters":["%s"],"start":%d,"end":%d}`, meter, start, end), ok: 200},
 		{method: "POST", template: "/eeg/v2/{ecid}/rawdata/delete", path: v2 + "/rawdata/delete",
@@ -89,7 +91,6 @@ func routes() []route {
 			body: fmt.Sprintf(`{"start":%d,"end":%d,"cps":[{"meteringPoint":"%s","direction":"CONSUMPTION","activeSince":%d,"inactiveSince":%d}]}`,
 				start, end, meter, start, end), ok: 200},
 		{method: "GET", template: "/eeg/{ecid}/lastRecordDate", path: "/eeg/" + ecId + "/lastRecordDate", ok: 200},
-		{method: "POST", template: "/eeg/{ecid}/excel/export/{year}/{month}", path: "/eeg/" + ecId + "/excel/export/2026/6", ok: 400}, // no participant list to export (#53)
 		{method: "POST", template: "/eeg/{ecid}/excel/report/download", path: "/eeg/" + ecId + "/excel/report/download",
 			body: fmt.Sprintf(`{"start":%d,"end":%d,"communityId":"%s","cps":[{"meteringPoint":"%s","direction":"CONSUMPTION","activeSince":%d,"inactiveSince":%d}]}`,
 				start, end, ecId, meter, start, end), ok: 200},
@@ -235,5 +236,5 @@ func TestRouteWalkGuard(t *testing.T) {
 	require.NoError(t, err)
 	sort.Strings(unlisted)
 	assert.Empty(t, unlisted, "routes without the auth matrix")
-	assert.Len(t, seen, 21, "16 REST routes, /query (two GraphQL fields) and the two health probes (GET, HEAD)")
+	assert.Len(t, seen, 21, "16 REST routes (mail export removed, 261205-mm1), /query (two GraphQL fields) and the two health probes (GET, HEAD)")
 }

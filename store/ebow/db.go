@@ -1,7 +1,6 @@
 package ebow
 
 import (
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -82,45 +81,6 @@ func NewId() Id {
 	return Id(b)
 }
 
-// ParseId parses the user-friendly output of String to an Id.
-func ParseId(s string) (Id, error) {
-	b, err := base64.RawURLEncoding.DecodeString(s)
-	if err != nil {
-		return "", err
-	}
-	if len(b) != 8 {
-		return "", fmt.Errorf("bow.ParseId: input must be exactly 8 bytes long")
-	}
-	return Id(b), nil
-}
-
-// String returns a user-friendly format of the Id.
-func (id Id) String() string {
-	return base64.RawURLEncoding.EncodeToString([]byte(id))
-}
-
-func (id Id) MarshalJSON() ([]byte, error) {
-	s := id.String()
-	b := make([]byte, len(s)+2)
-	b[0] = '"'
-	copy(b[1:], s)
-	b[len(b)-1] = '"'
-	return b, nil
-}
-
-func (id *Id) UnmarshalJSON(data []byte) error {
-	var s string
-	err := json.Unmarshal(data, &s)
-	if err != nil {
-		return err
-	}
-	if s == "" {
-		return nil
-	}
-	*id, err = ParseId(s)
-	return err
-}
-
 func (id Id) Marshal(in []byte) ([]byte, error) {
 	return []byte(id), nil
 }
@@ -136,20 +96,6 @@ type Option func(db *DB) error
 func SetReadOnly(readOnly bool) Option {
 	return func(db *DB) error {
 		db.readOnly = readOnly
-		return nil
-	}
-}
-
-func SetCodec(c codec.Codec) Option {
-	return func(db *DB) error {
-		db.codec = c
-		return nil
-	}
-}
-
-func SetLogger(logger badger.Logger) Option {
-	return func(db *DB) error {
-		db.badgerOptions.Logger = logger
 		return nil
 	}
 }
@@ -176,7 +122,7 @@ type DB struct {
 // Open opens a database at the given directory. If the directory doesn't exist,
 // then it will be created.
 //
-// Configure the database by passing the result of functions like SetCodec or
+// Configure the database by passing the result of functions like SetReadOnly or
 // SetBadgerOptions.
 //
 // Make sure to call Close after you're done.
@@ -287,13 +233,13 @@ func (db *DB) Badger() *badger.DB {
 
 // Close releases all database resources.
 func (db *DB) Close() error {
+	var releaseErr error
 	if db.bucketId != nil {
-		err := db.bucketId.Release()
-		if err != nil {
-			return err
-		}
+		releaseErr = db.bucketId.Release()
 	}
-	return db.db.Close()
+	// Close Badger also when Release failed: otherwise its directory lock stays until the process restarts and
+	// every later open of the store fails (energystore 261202-mm2).
+	return errors.Join(releaseErr, db.db.Close())
 }
 
 func (db *DB) bucket(name string) (*Bucket, bool) {
@@ -328,22 +274,59 @@ func (db *DB) createBucket(txn *badger.Txn, name string) (*Bucket, error) {
 	// first byte of keys are reserved for internal use, bucket ids can't
 	// have their first byte between 0 and 8.
 	nextId += 8 * 256
-	if nextId > MaxBuckets {
-		return nil, fmt.Errorf("bow.createBucket: reached maximum amount of buckets limit (%d)",
-			MaxBuckets)
-	}
-
 	var id bucketId
-	binary.BigEndian.PutUint16(id[:], uint16(nextId))
+	if nextId > MaxBuckets {
+		// Every open of a store leases 1000 ids of the sequence, and an open that is not closed cleanly (pod
+		// killed, crash) loses its lease. Old stores used the sequence up while having only a few buckets
+		// (prod 2026-12-02, energystore 261202-mm1), so take the lowest free id instead.
+		if id, err = db.freeBucketId(); err != nil {
+			return nil, err
+		}
+	} else {
+		binary.BigEndian.PutUint16(id[:], uint16(nextId))
+	}
 	db.meta.Buckets[name] = bucketMeta{
 		Id: id,
 	}
 	err = db.writeMeta(txn)
 	if err != nil {
+		// not stored: drop it again, otherwise records land under an id the next open does not know
+		// (energystore 261202-mm3)
+		delete(db.meta.Buckets, name)
 		return nil, err
 	}
 
 	return &Bucket{db: db, id: id}, err
+}
+
+// freeBucketId returns the lowest bucket id that no bucket of the meta record uses and that prefixes no key
+// (no data left by a bucket whose meta record was never written). The caller holds metaMu.
+func (db *DB) freeBucketId() (bucketId, error) {
+	used := map[bucketId]bool{}
+	for _, m := range db.meta.Buckets {
+		used[m.Id] = true
+	}
+	var id bucketId
+	err := db.db.View(func(txn *badger.Txn) error {
+		opts := badger.DefaultIteratorOptions
+		opts.PrefetchValues = false
+		for n := 8 * 256; n <= MaxBuckets; n++ {
+			binary.BigEndian.PutUint16(id[:], uint16(n))
+			if used[id] {
+				continue
+			}
+			opts.Prefix = id[:]
+			it := txn.NewIterator(opts)
+			it.Rewind()
+			empty := !it.Valid()
+			it.Close()
+			if empty {
+				return nil
+			}
+		}
+		return fmt.Errorf("bow.createBucket: no free bucket id (limit %d)", MaxBuckets)
+	})
+	return id, err
 }
 
 func (db *DB) readMeta(txn *badger.Txn) error {

@@ -40,7 +40,7 @@ func (c RawSourceLine) DeepCopy(nConsumer, nProducer int) RawSourceLine {
 func MakeRawSourceLine(id string, consumerSize, producerSize int) *RawSourceLine {
 	return &RawSourceLine{Id: id,
 		Consumers: make([]float64, consumerSize), Producers: make([]float64, producerSize),
-		QoVConsumers: make([]int, consumerSize), QoVProducers: make([]int, consumerSize),
+		QoVConsumers: make([]int, consumerSize), QoVProducers: make([]int, producerSize),
 	}
 }
 
@@ -52,11 +52,8 @@ func CreateInitializedBoolSlice(size int, initVal bool) []bool {
 	return boolSlice
 }
 
-type EegEnergy struct {
-	Report  *EnergyReport       `json:"report"`
-	Results []*EnergyReport     `json:"intermediateReportResults"`
-	Meta    []*CounterPointMeta `json:"meta"`
-}
+// MetaRecordId is the key of the community-wide meta record (CounterPointMeta of every metering point).
+const MetaRecordId = "cpmeta/0"
 
 type RawSourceMeta struct {
 	Id               string              `bow:"key"`

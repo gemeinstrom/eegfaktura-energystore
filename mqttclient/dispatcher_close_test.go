@@ -139,15 +139,25 @@ func TestExecuteBatchStopsBetweenSteps(t *testing.T) {
 
 // One janitor pass closes at most parallel idle executors.
 func TestCloseIdleAtMostParallelPerPass(t *testing.T) {
-	rec := &laneRecorder{}
+	rec := &laneRecorder{closeGate: make(chan struct{})}
 	d := newLaneDispatcher(t, 2, 50, time.Hour, rec)
+	var tenants []string
 	for n := 0; n < 8; n++ {
-		m := laneMsg(fmt.Sprintf("TE10000%d", n), 0)
+		tenants = append(tenants, fmt.Sprintf("TE10000%d", n))
+		m := laneMsg(tenants[n], 0)
 		d.Submit(m)
 		awaitAcks(t, []*testsupport.Message{m})
 	}
-	d.closeIdle(time.Now().Add(2 * time.Hour)) // all idle for longer than idleTimeout
-	require.Eventually(t, func() bool { return rec.snapshot().closed >= 2 }, 5*time.Second, time.Millisecond)
-	time.Sleep(50 * time.Millisecond)
-	assert.Equal(t, 2, rec.snapshot().closed)
+	closeIdleAfterLanes(t, d, tenants...) // all idle for longer than idleTimeout; their Close waits for the gate
+	d.mu.Lock()
+	closing := 0
+	for _, tq := range d.tenants {
+		if tq.busy {
+			closing++
+		}
+	}
+	d.mu.Unlock()
+	assert.Equal(t, 2, closing, "the pass takes at most parallel executors")
+	close(rec.closeGate)
+	require.Eventually(t, func() bool { return rec.snapshot().closed == 2 }, 5*time.Second, time.Millisecond)
 }
