@@ -100,9 +100,14 @@ func TestCallerRequestContract(t *testing.T) {
 		assert.NoError(t, decodeStrict(tc.target, []byte(tc.body)), "eegfaktura-web energy.service.ts:%d", tc.line)
 	}
 	// ExcelReportRequest (web src/models/reports.model.ts): start, end, communityId, cps[meteringPoint,
-	// direction, name, activeSince, inactiveSince].
+	// direction, name, activeSince, inactiveSince], summaryOnly (platform#303).
 	assert.NoError(t, decodeStrict(&excel.ExportParticipantEnergy{}, []byte(
-		`{"start":1,"end":2,"communityId":"x","cps":[{"meteringPoint":"x","direction":"CONSUMPTION","name":"n","activeSince":1,"inactiveSince":2}]}`)))
+		`{"start":1,"end":2,"communityId":"x","cps":[{"meteringPoint":"x","direction":"CONSUMPTION","name":"n","activeSince":1,"inactiveSince":2}],"summaryOnly":true}`)))
+	// gaps (platform#310): optional per metering point, in the report and in the pre-billing check.
+	assert.NoError(t, decodeStrict(&excel.ExportParticipantEnergy{}, []byte(
+		`{"start":1,"end":2,"communityId":"x","cps":[{"meteringPoint":"x","direction":"CONSUMPTION","activeSince":1,"inactiveSince":2,"gaps":[{"from":1,"to":2}]}]}`)))
+	assert.NoError(t, decodeStrict(&model.BillingCheckRequest{}, []byte(
+		`{"start":1,"end":2,"cps":[{"meteringPoint":"x","direction":"CONSUMPTION","activeSince":1,"inactiveSince":2,"gaps":[{"from":1,"to":2}]}]}`)))
 }
 
 // seedCommunity stores one consumer and one producer for one day and starts the gRPC fakes.

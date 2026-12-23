@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"time"
 
 	"at.ourproject/energystore/internal/logging/glog"
@@ -33,6 +32,8 @@ type ExportParticipantEnergy struct {
 	End         int64           `json:"end"`
 	CommunityId string          `json:"communityId"`
 	Cps         []ParticipantCp `json:"cps"`
+	// SummaryOnly leaves out the sheet "Energiedaten" (platform#303); missing means the full workbook as before.
+	SummaryOnly bool `json:"summaryOnly"`
 }
 
 type ParticipantCp struct {
@@ -48,6 +49,13 @@ type ParticipantCp struct {
 	// und die Tage, an denen sie auftraten (chronologisch, ohne Dubletten).
 	QoVCount [3]int      `json:"qoVCount,omitempty"`
 	QoVDays  [3][]string `json:"qoVDays,omitempty"`
+	// Gaps: days inside the active period without supply, treated like inactive (platform#310); optional.
+	Gaps []model.DateGap `json:"gaps,omitempty"`
+	// gapDays are Gaps as day numbers, computed once in createRunnerContext.
+	gapDays utils.GapDays
+	// GapValueDays: days (dd.mm.yyyy, chronological, no duplicates) inside a gap on which the metering point
+	// has a value; filled by the summary sheet while it counts them (platform#310).
+	GapValueDays []string `json:"-"`
 }
 
 type SummaryMeterResult struct {
@@ -64,6 +72,7 @@ type SummaryMeterResult struct {
 	CountL2       int
 	CountL3       int
 	Days          [3][]string
+	GapValueDays  []string
 	Total         float64
 	Coverage      float64
 	Share         float64
@@ -79,25 +88,6 @@ func returnFloatValue(array []float64, idx int) float64 {
 		return array[idx]
 	}
 	return 0
-}
-
-func ExportEnergyDataToMail(ctx context.Context, tenant, ecid, to string, year, month int, cps *ExportParticipantEnergy) error {
-
-	buf, err := ExportExcel(ctx, tenant, ecid, year, month, cps)
-	if err != nil {
-		return err
-	}
-
-	filename := fmt.Sprintf("%s-Energie Report-%d%.2d.xlsx", tenant, year, month)
-	return utils.SendMail(tenant, to, fmt.Sprintf("EEG (%s) - Excel Report", tenant), nil, &filename, buf)
-}
-
-func ExportExcel(ctx context.Context, tenant, ecid string, year, month int, cps *ExportParticipantEnergy) (*bytes.Buffer, error) {
-	start := time.Date(year, time.Month(month), 1, 0, 0, 0, 0, time.Local)
-	end := time.Date(year, time.Month(month)+1, 0, 0, 0, 0, 0, time.Local)
-
-	//return CreateExcelFile(tenant, start, end, cps)
-	return ExportEnergyToExcel(ctx, tenant, ecid, start, end, cps)
 }
 
 type periodRange struct {
@@ -147,24 +137,11 @@ func createRunnerContext(db ebow.IBowStorage, start, end time.Time, cps *ExportP
 		}
 	}
 
-	//metaCon := []*model.CounterPointMeta{}
-	//metaPro := []*model.CounterPointMeta{}
-	//for _, k := range cps.Cps {
-	//	if v, ok := metaMap[k.MeteringPoint]; ok {
-	//		if v.Dir == model.CONSUMER_DIRECTION {
-	//			metaCon = append(metaCon, v)
-	//		} else {
-	//			metaPro = append(metaPro, v)
-	//		}
-	//	}
-	//}
-	//meta := append(metaCon, metaPro...)
-	//countCons, countProd := utils.CountConsumerProducer(meta)
-
 	var _cps []*ParticipantCp
 	var producers []*ParticipantCp
 	var consumers []*ParticipantCp
 	for i, _ := range cps.Cps {
+		cps.Cps[i].gapDays = utils.NewGapDays(cps.Cps[i].Gaps)
 		_cps = append(_cps, &cps.Cps[i])
 		// A metering point without stored data has no meta entry: no columns for it (the energy
 		// sheet dereferenced the missing meta and panicked); the summary sheet skips it as well.
@@ -254,10 +231,7 @@ func (er *EnergyRunner) run(db ebow.IBowStorage, f *excelize.File, start, end ti
 		return nil, err
 	}
 
-	sYear, sMonth, sDay := start.Year(), int(start.Month()), start.Day()
-	eYear, eMonth, eDay := end.Year(), int(end.Month()), end.Day()
-
-	iterCP := db.GetLineRange("CP", fmt.Sprintf("%.4d/%.2d/%.2d/", sYear, sMonth, sDay), fmt.Sprintf("%.4d/%.2d/%.2d/", eYear, eMonth, eDay))
+	iterCP := db.GetLineRange("CP", utils.DayKey(start), utils.DayKey(end))
 	defer iterCP.Close()
 
 	var _lineG1 model.RawSourceLine
@@ -319,9 +293,6 @@ func (er *EnergyRunner) run(db ebow.IBowStorage, f *excelize.File, start, end ti
 }
 
 func ExportEnergyToExcel(ctx context.Context, tenant, ecid string, start, end time.Time, cps *ExportParticipantEnergy) (*bytes.Buffer, error) {
-	if cps == nil { // the export lists only the given metering points (#53)
-		return nil, errors.New("no metering points given for the export")
-	}
 	db, err := ebow.OpenStorage(tenant, ecid)
 	if err != nil {
 		return nil, err
@@ -338,16 +309,23 @@ func ExportEnergyToExcel(ctx context.Context, tenant, ecid string, start, end ti
 	// Das Uebersichtsblatt muss das ERSTE sein: es uebernimmt das Standardblatt "Sheet1"
 	// (SummarySheet.initSheet). Steht es nicht vorn, legt es ein eigenes Blatt an und "Sheet1"
 	// bliebe in der Datei stehen.
-	runner := NewEnergyRunner([]Sheet{
-		&SummarySheet{name: "Summary", excel: f},
-		&EnergySheet{name: "Energiedaten", excel: f},
-	})
-	return runner.run(db, f, start, end, cps)
+	sheets := []Sheet{&SummarySheet{name: "Summary", excel: f}}
+	if !cps.SummaryOnly {
+		sheets = append(sheets, &EnergySheet{name: "Energiedaten", excel: f})
+	}
+	return NewEnergyRunner(sheets).run(db, f, start, end, cps)
 }
 
 func addLine(ctx *RunnerContext, line *model.RawSourceLine, stylesQoV []int) []interface{} {
 	lineDate, _ := utils.ConvertRowIdToTime("CP", line.Id)
 	consumerMatrix, producerMatrix := utils.ConvertLineToMatrix(line)
+	// A value in a supply gap has the L3 colour whatever its quality, also the slots without a value (platform#310).
+	setGapCell := func(row, col int, matrix *model.Matrix, qov int) excelize.Cell {
+		if qov < 1 || qov > 3 {
+			return excelize.Cell{Value: "", StyleID: stylesQoV[4]}
+		}
+		return excelize.Cell{Value: utils.RoundToFixed(matrix.GetElm(row, col), 6), StyleID: stylesQoV[4]}
+	}
 	setCellValue1 := func(row, col int, matrix *model.Matrix, qov int) excelize.Cell {
 		_qov := qov
 		if _qov == 1 {
@@ -365,12 +343,19 @@ func addLine(ctx *RunnerContext, line *model.RawSourceLine, stylesQoV []int) []i
 
 	participantCells := func(p *ParticipantCp, m *model.CounterPointMeta) []interface{} {
 		if p.Direction == model.CONSUMER_DIRECTION {
-			if utils.IsLineDateOutOfRange(lineDate, [2]int64{p.ActiveSince, p.InactiveSince}) {
-				//if lineDate.Before(time.UnixMilli(p.ActiveSince)) || lineDate.After(time.UnixMilli(p.InactiveSince)) {
+			inactive, gapValue := utils.GapSlot(lineDate, p.gapDays, utils.GapValue(line.Consumers, line.QoVConsumers, m.SourceIdx, 3))
+			if inactive || utils.IsLineDateOutOfRange(lineDate, [2]int64{p.ActiveSince, p.InactiveSince}) {
 				return []interface{}{
 					excelize.Cell{Value: ""},
 					excelize.Cell{Value: ""},
 					excelize.Cell{Value: ""},
+				}
+			}
+			if gapValue {
+				return []interface{}{
+					setGapCell(m.SourceIdx, 0, consumerMatrix, utils.GetInt(line.QoVConsumers, (m.SourceIdx*3)+0)),
+					setGapCell(m.SourceIdx, 1, consumerMatrix, utils.GetInt(line.QoVConsumers, (m.SourceIdx*3)+1)),
+					setGapCell(m.SourceIdx, 2, consumerMatrix, utils.GetInt(line.QoVConsumers, (m.SourceIdx*3)+2)),
 				}
 			}
 			return []interface{}{
@@ -379,11 +364,17 @@ func addLine(ctx *RunnerContext, line *model.RawSourceLine, stylesQoV []int) []i
 				setCellValue1(m.SourceIdx, 2, consumerMatrix, utils.GetInt(line.QoVConsumers, (m.SourceIdx*3)+2)),
 			}
 		} else {
-			if utils.IsLineDateOutOfRange(lineDate, [2]int64{p.ActiveSince, p.InactiveSince}) {
-				//if lineDate.Before(time.UnixMilli(p.ActiveSince)) || lineDate.After(time.UnixMilli(p.InactiveSince)) {
+			inactive, gapValue := utils.GapSlot(lineDate, p.gapDays, utils.GapValue(line.Producers, line.QoVProducers, m.SourceIdx, 2))
+			if inactive || utils.IsLineDateOutOfRange(lineDate, [2]int64{p.ActiveSince, p.InactiveSince}) {
 				return []interface{}{
 					excelize.Cell{Value: ""},
 					excelize.Cell{Value: ""},
+				}
+			}
+			if gapValue {
+				return []interface{}{
+					setGapCell(m.SourceIdx, 0, producerMatrix, utils.GetInt(line.QoVProducers, (m.SourceIdx*2)+0)),
+					setGapCell(m.SourceIdx, 1, producerMatrix, utils.GetInt(line.QoVProducers, (m.SourceIdx*2)+1)),
 				}
 			}
 			return []interface{}{

@@ -6,9 +6,344 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and
 versioning follows the deployment release tags. Detailed diffs stay in the `git log`;
 this changelog highlights the changes relevant for overview and operations.
 
+Changes that are merged but not released yet are in `changelog.d/` (one file per pull request, see its
+README); the release moves them here.
+
 ## [Unreleased]
 
+## [1.16.0] – 2026-12-13
+
 ### Changed
+- **Supply gaps, report summary (platform#310):** in a gap a missing value (L0) no longer counts as L0 and no longer
+  sets "Daten OK" to false, even when another value of the same quarter hour is present; the present value counts as
+  before (sums, quality) and stays marked. A value of 0 in a gap counts as missing per value as well (no L2/L3 from it). Outside gaps nothing changes; the check before billing is unchanged.
+- **Supply gaps (platform#310), review follow-up:** the gaps of a metering point are converted to day numbers once per
+  request instead of for every quarter hour of the report and the check; the report request and the pre-billing check
+  answer 400 ("too many gaps in the request") above 10,000 gaps in total (the limit of 100 per entry stays; caller
+  eegfaktura-web, which sends a few gaps per metering point). No change
+  to the results. The helpers for the gap note moved to `excel/gapnote.go`; new tests pin the response key `gapValueDays`
+  of the check and cover producers, several or overlapping gaps and gaps beyond the period.
+
+## [1.15.0] – 2026-12-13
+
+### Added
+- **Optional `gaps` in the energy report and the pre-billing check request** (platform#310, caller eegfaktura-web). Each
+  metering point entry may list `gaps: [{from, to}]` (epoch ms of the local start of day, `to` = last gap day,
+  inclusive, like `activeSince`/`inactiveSince`). A quarter hour inside a gap without a value counts like one outside
+  the active period: no sums, no L0/L2/L3 counts, DataOk unaffected, empty cells in the energy sheet, no missing-value
+  or L3 finding in the check. A gap never hides a value, though: a gap quarter hour in which the metering point has a
+  value (a slot with a quality other than L0 and a value other than 0; zeros count as no value, because the Excel import
+  writes empty cells as L1 zeros) counts like a normal active one (sums, quality, L0/L2/L3, first and last data in the
+  check). The report marks it in the L3 colour (a state to clean up, like L3): the cell with the metering point id in
+  the Summary sheet, with a note "Werte in Versorgungslücke: <days> – klären", and the cells of that quarter hour in the
+  sheet "Energiedaten" (the mark wins over the quality colours, slots without a value are marked and empty). The check
+  returns the days as `gapValueDays` (YYYY-MM-DD, chronological, per metering point entry, `[]` if none); gap days stay
+  out of the missing-value count. Days are compared as local calendar days, so a gap ending on a clock change day (25 or
+  23 hours) is covered whole. The pre-billing check no longer counts gap days as missing, so web's Smart re-request does
+  not ask the grid operator for them again. A request with a gap whose `from` is after its `to`, or with more than 100
+  gaps for one metering point, is answered with 400 and a JSON error (report and check). Older callers send none:
+  unchanged.
+
+### Changed
+- **CI: the security scan restores the sbt cache** (shared `security-scan.yml`, synced from eegfaktura-testbench). Its
+  "Build dependencies" job started sbt without a cache and fetched sbt and the build's plugins from Maven Central on every
+  run (HTTP 429 in eda-xp on 2026-12-06); it now restores the repository's sbt cache, read only. The m2 cache key also
+  follows `project/build.properties` and `project/*.scala` (W-261028-mm7). Without `build.sbt` nothing changes.
+- **CI: the security scan also runs for a commit that changes only the CHANGELOG** (shared `security-scan.yml`).
+  Such a commit skipped the whole scan, the secret scan included, and the next push's range starts after it; release
+  commits still build no image (`rolling-release.yml`). The scan results kept for the CI report now carry the line numbers
+  of misconfigurations (W-261207-mm2) and no scan metadata; the secrets summary names the range step's outcome.
+- **CI: the Go cache holds what the full test suite needs.** setup-go's cache was saved by the job that finished
+  first, the unit job, so the full suite rebuilt every package with the race detector on each run, and the first run of every pull request started without a test build.
+  Now only the full suite saves the cache and the unit job only restores it; the new workflow `go-cache.yml` builds the
+  checks' packages on a push to `main` (no test runs) whenever `go.sum` or the Go version gives a new key, so pull
+  requests start warm. Building all test packages with the race detector takes 48 s cold and 7 s warm (locally); the full suite is dominated by the tests themselves, so the gain there is about that build time.
+
+## [1.14.0] – 2026-12-06
+
+### Security
+- **OpenTelemetry 1.47.0** (`go.opentelemetry.io/otel`, `/metric`, `/trace`; Dependabot #41, GHSA-q7gw-24fr-5p69, published 2026-10-02): attribute values were not shortened to `AttributeValueLengthLimit` in every path.
+
+### Added
+
+- **Energy export: optional `summaryOnly`** (platform#303). `POST /eeg/{ecid}/excel/report/download` with
+  `"summaryOnly": true` builds only the sheet „Summary“, without „Energiedaten“. Without the field the workbook stays
+  as before. Caller: eegfaktura-web (roll out energystore first).
+
+### Fixed
+
+- **Quality of sums follows the ebUtilities rule** (tracking energystore #30, ES-15). The quality of a sum is the
+  worst quality (L1 < L2 < L3) of all values that went into it, as the ebUtilities „Regelung für das
+  Qualitätsmanagement der Smart-Meter-Kommunikation und Methodiken zur Ersatzwertbildung“ (valid from 07.10.2024)
+  says: „Der schlechteste Status eines einzelnen Zählpunktes im Aggregat ergibt den Status des Aggregates.“ Every
+  value column counts (G.01, G.02, G.03 of each consumer, both columns of each producer), including the last
+  consumer and producer, and a short quality array no longer resets the result. Before, all-L1 data came out as 0
+  in the summary, the load curve and the intra-day report (the fold started at 0, which L1 never replaced), the
+  summary left out the last consumer and producer, and only G.01 counted. Now `/summary`, `/intra-day-report`,
+  `/load-curve-report`, `/combined-report` and `GET /raw?f=agg(…)` report 1 for all-L1 data and 3 as soon as one
+  value is L3; a sum without any value with a quality reports 0 (also the aggregate slots of `f=agg`, which
+  started at 1). **Contract change** of the JSON fields `qoVConsumer`/`qoVProducer` and of the `qov` of `f=agg`.
+  Callers: eegfaktura-web reads `qoVConsumer`/`qoVProducer` only in its types (`src/models/energy.model.ts`), without
+  a display; eegfaktura-v3 deserialises them from `POST /eeg/v2/{ecid}/summary` (`EnergyStoreClient.summary`,
+  `EsReportData`; contract fixture `contract/testdata/v3/EnergyStoreWire.kt` in this repository), its
+  `EnergyStoreWitness` compares only kWh and v3 computes its own quality; backend, billing and admin do not read
+  them. `f=agg` no longer marks a bucket with a missing quarter hour (it was 0, it is now the worst quality of the
+  values that arrived); gaps count as L3 only once the participation windows are passed (tracking energystore
+  #30). The stored day sums are recomputed: `daySumVersion` 3 → 4, each stored day is read as missing and
+  computed from its rows by the first report or `/daily` that needs it and stored again (a day locked by a writer
+  is stored on a later read), no step at start. A rollback reads the new sums as missing and recomputes them with
+  the old rule. **Not part of this change:** the rule's „missing value of a participating metering point counts as L3“.
+  The metadata cannot tell it from a metering point that does not take part (`cpmeta` period = span of the data
+  that arrived, no activation or inactive dates); a missing value does not count for the quality of a sum.
+  Unchanged: billing check, Excel summary sheet and `POST /daily`.
+- **`MakeRawSourceLine` sizes `QoVProducers` by the producer count** (known-errors #46, pre-existing). It used the
+  consumer count, so the producer quality array of an empty row had the wrong length.
+- **`estore move` refuses a producer** (tracking energystore 261205-mm4). Before, the command copied no rows for a
+  producer but still flipped its direction in `cpmeta/0`. It now stops with an error before anything is written;
+  moving a producer to a consumer is not supported.
+- **`estore move` moves the quality values of a consumer completely** (tracking energystore 261205-mm6, pre-existing).
+  The consumer quality values (QoV) were cut with the length of the already shortened value list, so they stayed
+  behind in the row; they are now cut with their own length.
+- **A failed or refused MQTT subscription is retried and logged** (tracking energystore 261205-mm5). Before, a failed
+  subscribe was only logged once and the service ran without importing. The subscription now runs in the background
+  and is retried (pause 1 s, doubling, at most 1 min) until it succeeds, also when the broker refuses it (SUBACK 0x80,
+  which paho reports without an error), and is made again after every reconnect (a broker without the persistent
+  session has none). While it is inactive the service logs an ERROR „import subscription inactive“ per attempt
+  (`event.action` `mqtt.subscribe.inactive`). `/readyz` does not depend on it: reports, dashboard and exports stay
+  available. Reconnect behaviour of the MQTT client is unchanged.
+
+### Changed
+
+- **Code quality, December review** (tracking energystore 261205-mm2-3 to -11): one layout for day keys and row
+  prefixes, the dashboard queries and the summary build their consumer once, `calcPeriod` with fewer parameters,
+  `GetDaySums` moved to the test helpers, a guard test for the row decoder, `/daily` stream test split (the heap
+  measurement is skipped with `-short`), `calculation/daily_test.go` split. Stored formats, answers and report
+  values are unchanged.
+- **Code quality, full review of December** (tracking energystore 261205-mm3: -2, -5 to -9, -11 to -18, -20 to -23,
+  -25): removed commented-out code, unreferenced test files and workbooks, the unused `EegEnergy` GraphQL scalar,
+  unused model types and parts of the copied `ebow` library (msgp codec, Id parsing, option setters; `tinylib/msgp`
+  leaves `go.mod`); one helper each for the day key, the meta record key and registering a metering point; one table
+  for the meter code columns of the Excel import (pinned by a golden test of what the import stores); the POST/GET
+  twins of the load curve and combined report are one handler each; `GQLProtect` and `verifyRequest` share the token
+  and tenant check; one gRPC connection to the master data service instead of one dial per request;
+  `signal.NotifyContext`; tests without `go:linkname`, with a pool of their own and one way to build a test store.
+  Stored data, REST and GraphQL answers and status codes, report and export values and the MQTT handling are
+  unchanged. Three visible details: `estore meta` still accepts the flags it copied from Badger's info command, but
+  they are deprecated and say so on stderr; the V(4) timing lines of the REST handlers are gone (the access line has
+  the duration); the V(3) log line „captured %v, stopping“ on SIGTERM is gone (the shutdown itself is unchanged).
+  The connection to the master data service is one connection per process, made at the first request: while the
+  master service is down a request fails fast, the reconnect backoff is at most 1 s, no keepalive.
+
+### Removed
+
+- **Mail export route `POST /eeg/{ecid}/excel/export/{year}/{month}` removed** (tracking energystore 261205-mm1).
+  No client has called it since web dropped the call in March 2024; since 1.9.0 (energystore #53) it answered 400 and sent no
+  mail. With it go the mail function, the gRPC mail client (`protoc/excel.proto`) and the setting
+  `services.mail-server`, which can be dropped from deployments. The Excel download (`/excel/report/download`) is
+  unchanged.
+
+## [1.13.3] – 2026-12-03
+
+### Security
+- **klauspost/compress 1.20.5** (CVE-2026-116591 / GHSA-fpmh-frq8-7rj8 / GO-2026-6865, zstd panic on two-block
+  frames): the indirect module (used by BadgerDB for its table compression) moves from 1.18.7 to 1.20.5 (tagged
+  2026-11-19; the fix came with 1.20.2). No other module changes. The stores compress with Snappy (BadgerDB default),
+  so the affected zstd path is not reached; the bump clears the scanner finding. Stored format: tables written before
+  stay readable, and older images read the tables written now (the Snappy decoder is unchanged).
+- **Go 1.26.11**: the build image (`golang:1.26.11`), `go.mod` (`toolchain go1.26.11`; the `go 1.26.0` directive is
+  unchanged), the PR checks and the image build move from 1.26.10 to 1.26.11 (released 2026-11-02). It fixes
+  CVE-2026-97054 / GO-2026-6859 (`net/http`, HTTP/1 server crash; reached through the service's HTTP server). A patch
+  release: language version, GODEBUG defaults and garbage collector are unchanged.
+
+## [1.13.2] – 2026-12-02
+
+### Fixed
+- **Day sums also for old stores whose bucket id sequence is used up** (tracking energystore 261202-mm1). Every open
+  of a store leases 1000 ids of the sequence, and an open that is not closed cleanly loses its lease; in prod old
+  stores reached the limit (63487) with only a few buckets, so the day sum bucket could not be created („reached
+  maximum amount of buckets limit“, report without day sums since 1.13.1). A new bucket now takes the lowest id that
+  no bucket uses and that prefixes no key. Stores with ids left behave as before. **Stored format:** the meta record
+  gets the new bucket as usual; older versions read it unchanged.
+- **`Close` closes the store also when returning the unused bucket ids fails** (tracking energystore 261202-mm2,
+  pre-existing). Before, the store stayed locked until the process restarted and every later open of it failed.
+- **A bucket whose meta record could not be written is forgotten again** (tracking energystore 261202-mm3,
+  pre-existing). Before, records could land under an id the next open did not know.
+
+## [1.13.1] – 2026-12-02
+
+### Fixed
+- **Energy report no longer fails when the day sums cannot be stored** (prod 02.12.2026, release 1.13.0). If a store
+  could not create its day sum bucket, the bucket carried only the error and no database; every write read the
+  database first and panicked (`PutBytes`, nil pointer), so the report of these communities answered 500, and the
+  precompute after an MQTT import stopped with „panic while precomputing day sums“ (the other stores of the tenant
+  were skipped). Writes on such a bucket now return its error: the report computes the days without storing them
+  (without the speed-up of the day sums) and logs the cause as a warning „day sum … not stored“. Applies to `Put`,
+  `PutBytes`, `PutBatch` and `Delete`. Why the bucket cannot be created in prod is still open.
+
+## [1.13.0] – 2026-12-01
+
+### Added
+- **Energy report from day sums** (vfeeg-development/eegfaktura-platform#289, concept "Tagessummen im energystore (v1)",
+  stage 1): `POST /eeg/v2/{ecid}/report` keeps the summed values of every calendar day and reads them instead of
+  all quarter-hour rows with the values of every metering point. The first report of a period costs as much as
+  before; later ones read one entry per day. The values are the same bit for bit (golden test, table test over
+  year, half year, quarter and month). Reports with time windows (ZVT) read the rows as before.
+  - **New stored data:** keys `DAY/jjjj/mm/tt` in a new bucket `daysum` of every community store (binary, with a
+    format version; for 800 consumers and 330 producers about 25 kB per day and 9 MB per year uncompressed, about
+    7 MB per year on disk after compression, estimate of the prototype). `CP/…` and `cpmeta/…` are unchanged. No
+    migration: a sum is computed and stored by the first report that needs it, except while an import, Excel
+    upload or raw-data delete of the community runs; days without rows after the last day with rows of the
+    period are not stored.
+  - **Every write of rows drops the sums of its days** before it writes them (MQTT import, Excel upload, raw-data
+    delete, the tools `reset` and `move`), also with the switch off.
+  - **Switch** `daysums.enabled` (env `ENERGYSTORE_DAYSUMS_ENABLED`, default `true`): `false` reports from the rows
+    as in 1.12.0. **Check** `daysums.checkRate` (default `0.01`): that share of reports computes one stored day
+    again from its rows; a difference logs the error `day sum differs from its rows` and drops the sum.
+  - **Tool** `estore daysums-drop --tenant … --dir … --ecId …` deletes all sums of one community (refuses a
+    directory without a store), `estore daysums-drop --all --dir …` those of every community (skips directories
+    without a store; exit code 1 if a store failed).
+  - **Precompute after the import:** when the MQTT import closes the store of a community because no message came
+    (15 s, or 2 s while more than `import.parallel` are idle), it first computes and stores the sums of the days
+    its imports dropped, so the first report after a delivery no longer carries that time. Not when the store is
+    closed for `import.maxOpen` or on shutdown, and not after Excel upload, raw-data delete or the tools. New
+    switch `daysums.precompute` (env `ENERGYSTORE_DAYSUMS_PRECOMPUTE`, default `true`; nothing with
+    `daysums.enabled: false`). INFO line `day sums: precomputed tenant=… ecId=… days=… in … ms` per community and
+    session; a failure or panic is logged and leaves the sums to the next report.
+  - **Way back:** normally the switch (`daysums.enabled: false`), same version. **Rollback to an older version:
+    delete all `DAY` keys first:** scale energystore to 0, run `estore daysums-drop --all --dir /opt/energy/rawdata`
+    in a one-off pod with the image of this version and the energystore PVC (steps in the README, "Way back"),
+    check its output, then deploy the older version. The older version neither reads nor drops the sums; they
+    would be stale when this version runs again.
+- **Dashboard queries from the day sums** (platform#289, stage 2): every day sum also keeps the community values per
+  hour (consumption, allocated, distributed, production, surplus and the quality of consumers and producers; 24
+  hours by the wall-clock hour of the row id, about 1.2 kB per day). `/summary`, `/load-curve-report` (segments of
+  days, weeks or months), `/intra-day-report` and `/combined-report` read them instead of the rows for periods of
+  at most 12 months; the load curve of one day or over 12 months, `/billing-check`, the raw values and the Excel
+  exports stay on the rows; `/combined-report` reads the hours only if all its parts can, else the rows (a report
+  without any part, e.g. `["report"]`, reads the rows). Same JSON, same segments, names, counts and order.
+  **Values can differ in the last digits** (other order of the additions;
+  the difference grows with the sum, relative about 1e-12: the prototype measured 4e-7 kWh on a year of 1.8 million
+  kWh, the tests allow 1e-6 kWh). Only the row ids and hours are decoded for them, the hours lie at the start of
+  the entry. A day sum missing for them is
+  computed and stored as for the report, so the first dashboard call of a period without sums takes as long as
+  the first report. The format version of the day sums goes up to 2: sums stored by an earlier build are computed
+  again. Callers: eegfaktura-web (dashboard), eegfaktura-v3 (`EnergyStoreWitness.kt`, tolerance 0.001 kWh); no
+  path or field changes.
+- **New endpoint `POST /eeg/v2/{ecid}/daily`** (platform#289, concept "Tagessummen im energystore (v1)", "Grundlage
+  für v3"): per metering point and local day the value of every column, the number of quarter hours that arrived
+  and their merged QoV (v3's `mergeQov` over the quarter hours that arrived), for up to 366 days and any list of
+  metering points (optional day window each as local days, checked as in `/report`) in one call. The values are those of `/report` YM for
+  the day, bit for bit, including the `until` rule of the known error 261130-mm1. Same tenant and member checks as
+  `/report`. **New contract between services**; future caller: eegfaktura-v3, **day level only**: it replaces the
+  monthly `/report` calls and the zero-day `/raw` check of `DailySums.kt` and the day values (`slots`, `qov`) of
+  `energy_quality_daily`, not the table, listener and recorder (v3's quality screens need hour and quarter-hour
+  qualities). energystore-v2 has no `/daily`. Request and answer in the README. No existing endpoint changes.
+  - **Provisional contract** until eegfaktura-v3 connects: changes are additive only, clients ignore unknown
+    fields.
+  - **Compact answer, streamed:** entries match the request by position; per entry the window used (`from`,
+    `until` as local days, as in the request), `direction` (`CONSUMPTION`/`GENERATION`, null without energy),
+    `firstDate` and per column three arrays (`value`, `quarterHours`, `qov`), element `k` for the local day
+    `firstDate` + `k`; `firstDate` null and empty arrays without days, `"columns": {}` for a metering point
+    without energy. Days that are not consecutive give 500, never shifted values. The answer is written meter by
+    meter after every check has passed and the day sums are loaded; an error after the first byte is logged (a
+    client gone at warn) and drops the connection, so the client reads a broken body, never valid JSON (with gzip
+    the gzip stream may still end cleanly: check the JSON). Gzip as on the other routes. Measured
+    with 2,500 metering points (2,000 consumers, 500 producers) over a year of stored day sums, against the first
+    form (an object per day and column, built in memory): JSON 174 MB → 41 MB, peak heap 731 MB → 144 MB (44 MB
+    before the call; what stays is the day sums of the range), allocated 957 MB → 271 MB, 2.6 million → 0.26
+    million allocations, 1.3 s → 0.6 s. Charly's testbench measured the first form at about 1 GB per call for a
+    year of 2,500 metering points and 5.7 GB for 8 parallel calls (review #128).
+  - **Memory follows the request** (review #128, item 8): `/daily` decodes each stored day sum as it is read,
+    keeps only the columns of the requested metering points (this is the memory saving; skipping the hour values
+    saves decode time) and does not keep the stored bytes. Same
+    data, peak above the call before: one metering point over a year 52 MB → 1 MB (allocated 66 MB → 2 MB); all
+    2,500 metering points keep about 26 MB of day sums as before (peak 100 MB → 94 MB, mostly the encoding).
+    `/report` and the dashboard read the stored sums the same way, one entry at a time; their values are
+    unchanged. The stored format stays at version 3.
+  - **Limits:** at most 366 days, a request body of at most 4 MB, at most 10,000 meter entries and at most
+    2,000,000 meter days (entries × days, bounds the CPU time; about 90 MB of JSON); beyond, 400.
+  - **Differences to v3's own reader:** a value with an unknown method (quality 0) counts as not arrived (v3:
+    present with qov 0); on the autumn change day at most **96** quarter hours (v1 stores the doubled hour as one
+    row), so the caller must expect 96 there, not 100; `qov` 1 with `quarterHours` 0 means nothing arrived. A
+    day can have `value` ≠ 0 with `quarterHours` 0 (values with quality 0): keep a day when `quarterHours` > 0 or
+    `value` ≠ 0, judge completeness by `quarterHours` only.
+  - The day sums keep per value column the quarter hours with quality 1–3 and their largest quality (2 bytes per
+    column, about 6 kB more per day for 800 consumers and 330 producers). Format version 3: after the deploy every
+    stored sum is computed once more, so the first calls per community take as long as today.
+
+### Changed
+- **`/summary` and the `summary` part of `/combined-report` from the day sums: `qoVConsumer` and `qoVProducer` count
+  every metering point** (decision on open question 7b of the concept). From the rows the summary left out the
+  last consumer and the last producer of every row, the load curve and intra-day did not; now all three use the
+  same quality per hour. **Reported values change** where only the last consumer or producer has a substitute or
+  missing value (e.g. `qoVConsumer` 3 instead of 0). In `/combined-report` only when the whole request reads the
+  hours: with a part that needs the rows (e.g. `["summary","loadcurve"]` for one day) the summary keeps the old
+  quality. eegfaktura-web does not read these fields; with `daysums.enabled: false` the summary reads the rows as
+  before.
+- **Excel import of energy data reads the sheet as a stream only, about three times faster and with far less
+  memory.** Two calls made excelize load the whole worksheet into memory before and during the import: a
+  `SetCellStyle` on A12:A15 (without effect, the import reads raw values) and, for the log line on skipped rows,
+  `GetCellStyle` of the first skipped row – on every EDA file, whose first row (the disclaimer) is skipped. With the
+  sheet in memory, `Rows` also wrote it back as XML before streaming. The year file of the tests (34 metering
+  points, 35,040 quarter hours, 153 MB of sheet XML): import 26 s → 9.4 s. Same imported values.
+  **Log line changed:** „Could not handle row format, N rows skipped; first skipped row R“ no longer names the cell
+  style.
+
+### Fixed
+- **Load curve (`/load-curve-report`, dashboard "Lastverteilung") keeps its last day, week or month when the data
+  end on the first quarter hour of it** (pre-existing error 261130-mm6). Before, that segment was left out with its
+  value. **The shown curve changes** in this case: one more bar at the end.
+
+## [1.12.0] – 2026-11-28
+
+### Changed
+- **REST and GraphQL answers compressed** (gzip, or deflate when the client names that first) when the client
+  sends `Accept-Encoding` (browsers always do; web, admin and API applications on `/query/rawdata` get it then).
+  A client without the header gets plain JSON as before. `Vary: Accept-Encoding` on every route but the download. In
+  production the ingress does not compress: the energy report (`POST /eeg/v2/{ecid}/report`) sent up to 1.5 MB of
+  JSON. Level `BestSpeed`. Not compressed: the Excel download (`/eeg/{ecid}/excel/report/download`, xlsx is a zip
+  already) and websocket upgrades. gorilla/handlers was a dependency already.
+- **Energy report: rounding once per day** instead of once per requested metering point. The report rounded the
+  daily values of all consumers (and of every time window) again for each requested metering point. Now it rounds
+  them once per day and window; the rounding is idempotent, so the values are the same (golden test against the
+  former output). A report for 500 consumers + 10 producers over 30 days takes about **45 % less time** (benchmark:
+  0.34 s before, 0.18 s after).
+- **Energy rows are read about three times faster.** Reports, the Excel export and the other readers of the
+  quarter-hour rows decode them with a decoder of their own instead of `encoding/json` (benchmark, 500
+  consumers + 100 producers over 30 days: 1.17–1.24 s before, 0.37–0.39 s after). The values are the same bit
+  for bit; a row in any other shape than the one the store writes is still decoded by `encoding/json`. The
+  stored format and writing are unchanged.
+
+### Fixed
+- **Energy report: community totals reproducible** (energystore 261128-mm1, pre-existing): `totalConsumption` and
+  `totalProduction` were summed in random map order, so their last bits could differ between two runs of the same
+  report. They are now summed in sorted metering-point order. Only the last bits change (far below the 6 decimal
+  places); the values per metering point are unchanged.
+
+## [1.11.0] – 2026-11-11
+
+### Security
+- **excelize 2.11.1** (eegfaktura/eegfaktura-energystore#117, CVE-2026-107223, high): a crafted workbook with an
+  unbounded `<col max>` could hang the process or exhaust its memory. Was a pre-release commit of 2.11.1.
+
+### Changed
+- **Base image `debian:trixie-20261104-slim`** (eegfaktura/eegfaktura-energystore#116), was `trixie-20261027-slim`.
+
+### Security
+- **`/query` API for admins only** (energystore 261025-ca1): security relevant — details not published.
+  `/query/rawdata` and `/query/{ecid}/metadata` answer 403 unless the account is in `/EEG_ADMIN` or `/EEG_OWNER`
+  (the API client's tokens must carry the `access_groups` group mapper). Every account that used the API in
+  production is an admin. A superuser without one of these groups is refused: the realm role is not in the
+  API's tokens.
+- **Member access needs a verified e-mail address** (energystore 261025-ca1): security relevant — details not
+  published. Rollout: a member login whose e-mail address is not confirmed gets 403 on per-meter energy until the
+  address is confirmed; community totals, admin and owner logins are unaffected.
+
+### Changed
+- Dependabot (Docker base images): no more major updates (legacy system, replaced by v3 in the medium term; majors
+  only for security reasons, decision 23.10.2026), patch and minor updates come in one weekly grouped PR, new versions
+  only after a 7-day cooldown. `golang` stays on 1.26 (1.27 is a minor for Dependabot). Security updates for the
+  language ecosystems are unaffected.
 - **CI: no image build for a commit that only changes `CHANGELOG.md`** (platform#239): pushes and pull requests whose
   only change is the CHANGELOG, such as the release PR, skip the image build and the checks (PR checks, security
   scan, Snyk Code; the weekly schedules still run). Tag pushes still build. A release promotes

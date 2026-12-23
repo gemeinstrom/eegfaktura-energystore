@@ -1,7 +1,6 @@
 package utils
 
 import (
-	"errors"
 	"fmt"
 	"time"
 )
@@ -51,6 +50,11 @@ func ConvertUnixTimeToRowId(prefix string, time time.Time) (string, error) {
 		time.Second()), nil
 }
 
+// DayKey is the day part "yyyy/mm/dd/" of a row id; it bounds a day range of GetLineRange.
+func DayKey(t time.Time) string {
+	return fmt.Sprintf("%.4d/%.2d/%.2d/", t.Year(), int(t.Month()), t.Day())
+}
+
 func ConvertRowIdToTimeString(prefix, rawId string, loc *time.Location) (string, *time.Time, error) {
 	var y, m, d, hh, mm, ss int
 	if _, err := fmt.Sscanf(rawId, fmt.Sprintf("%s/%%d/%%d/%%d/%%d/%%d/%%d", prefix), &y, &m, &d, &hh, &mm, &ss); err != nil {
@@ -85,14 +89,6 @@ func WallTimeExists(w time.Time) bool {
 func DateToString(date time.Time) string {
 	return fmt.Sprintf("%.2d.%.2d.%.4d %.2d:%.2d:%.2d", date.Day(), date.Month(), date.Year(), date.Hour(), date.Minute(), date.Second())
 }
-
-//func StringToTime(date string) time.Time {
-//	var d, m, y, hh, mm, ss int
-//	if _, err := fmt.Sscanf(date, "%d.%d.%d %d:%d:%d", &d, &m, &y, &hh, &mm, &ss); err == nil {
-//		return time.Date(y, time.Month(m), d, hh, mm, ss, 0, time.Local)
-//	}
-//	return time.Now()
-//}
 
 func StringToTime(date string, defaultValue time.Time) time.Time {
 	if parsed, err := parseDateTime(date); err == nil {
@@ -129,10 +125,17 @@ func PeriodToStartEndTime(year, segment int, periodCode string) (time.Time, time
 				time.Date(year, time.Month(12), 31, 0, 0, 0, 0, time.UTC), nil
 		}
 	}
-	return time.Now(), time.Now(), errors.New(fmt.Sprintf("Wrong Time-Period (year: %d, segment: %d, type: %s)", year, segment, periodCode))
+	return time.Now(), time.Now(), fmt.Errorf("Wrong Time-Period (year: %d, segment: %d, type: %s)", year, segment, periodCode)
 }
 
+// localDayNumber is the calendar day of t in time.Local as yyyymmdd.
+func localDayNumber(t time.Time) int {
+	y, m, d := t.In(time.Local).Date()
+	return y*10000 + int(m)*100 + d
+}
+
+// IsLineDateOutOfRange reports whether lineDate lies outside [activeSince, inactiveSince]. The start is an
+// instant, the end day counts as a whole local calendar day (23, 24 or 25 h on clock change days).
 func IsLineDateOutOfRange(lineDate time.Time, rangeTime [2]int64) bool {
-	activeSince, inactiveSince := rangeTime[0], rangeTime[1]+86340000
-	return lineDate.Before(time.UnixMilli(activeSince)) || lineDate.After(time.UnixMilli(inactiveSince))
+	return lineDate.Before(time.UnixMilli(rangeTime[0])) || localDayNumber(lineDate) > localDayNumber(time.UnixMilli(rangeTime[1]))
 }

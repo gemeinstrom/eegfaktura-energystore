@@ -53,8 +53,11 @@ func (id *IntraDay) GetResult() []interface{} {
 }
 
 func (id *IntraDay) addToResult(ctx *EngineContext, t time.Time, line *model.RawSourceLine) error {
-	hour := t.Hour() // t is the start of the cached hour
+	id.addToHour(t.Hour(), line) // t is the start of the cached hour
+	return nil
+}
 
+func (id *IntraDay) addToHour(hour int, line *model.RawSourceLine) {
 	if _, ok := id.Result[hour]; !ok {
 		id.Result[hour] = &ReportData{}
 	}
@@ -65,14 +68,13 @@ func (id *IntraDay) addToResult(ctx *EngineContext, t time.Time, line *model.Raw
 		id.Result[hour].Consumed += line.Consumers[i]
 		id.Result[hour].Allocated += line.Consumers[i+1]
 		id.Result[hour].Distributed += line.Consumers[i+2]
-		id.Result[hour].QoVConsumer = calcQoV(id.Result[hour].QoVConsumer, line.QoVConsumers[i])
 	}
+	id.Result[hour].QoVConsumer = mergeQoVs(id.Result[hour].QoVConsumer, line.QoVConsumers)
 	pLen := len(line.Producers)
 	pLen = pLen - (pLen % 2)
 	for i := 0; i < pLen; i += 2 {
 		id.Result[hour].Produced += line.Producers[i]
 		id.Result[hour].Unused += line.Producers[i+1]
-		id.Result[hour].QoVProducer = calcQoV(id.Result[hour].QoVProducer, line.QoVProducers[i])
 	}
-	return nil
+	id.Result[hour].QoVProducer = mergeQoVs(id.Result[hour].QoVProducer, line.QoVProducers)
 }
